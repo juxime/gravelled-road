@@ -43,6 +43,17 @@ static int sweep_history_read(Ini* old, Ini* current, SweepParam* params,
             DictItem* b = sweep_find(current, fields[i][0], fields[i][1]);
             if (!a || !b || !a->str || !b->str || strcmp(a->str, b->str)) return -1;
         }
+        // Gamma is no longer part of the parameter vector when fixed. Do not
+        // silently project observations from a different discount into this
+        // smaller search space, even if they face the same opponent archive.
+        DictItem* fixed_gamma = sweep_find(current, "sweep.train.gamma", "enabled");
+        if (fixed_gamma && fixed_gamma->value == 0) {
+            DictItem* old_enabled = sweep_find(old, "sweep.train.gamma", "enabled");
+            DictItem* a = sweep_find(old, "train", "gamma");
+            DictItem* b = sweep_find(current, "train", "gamma");
+            if (!old_enabled || old_enabled->value != 0 || !a || !b
+                    || a->len || b->len || !isfinite(a->value) || a->value != b->value) return -1;
+        }
     }
     DictItem* league_games = sweep_find(current, "selfplay", "eval_league_games");
     if (league_games && league_games->value > 0) {

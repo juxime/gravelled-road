@@ -21,6 +21,14 @@ ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "logs/darkchess_paragons"
 ARCHIVE = ROOT / "paragons/darkchess"
 METRIC = "selfplay/paragon_min_score"
+SEARCH_PROFILE = "gamma1"
+TRAINER_NAME = "puffer_darkchess_paragons_gamma1"
+
+
+def cycle_name(state):
+    # A fixed discount is a different search from the historical gamma sweep.
+    # Retain both sets of results without importing incompatible observations.
+    return f'cycle_{state["cycle"]:04d}_{SEARCH_PROFILE}'
 
 
 def now():
@@ -92,7 +100,7 @@ class Cycle:
         return row
 
     def manifest(self, state):
-        directory = self.directory / "cycles" / f'cycle_{state["cycle"]:04d}'
+        directory = self.directory / "cycles" / cycle_name(state)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "darkchess").mkdir(exist_ok=True)
         manifest = make_manifest(state["paragons"], state["hero_id"])
@@ -222,6 +230,8 @@ class Cycle:
             "sweep.policy.hidden_size.enabled": 0, "sweep.policy.num_layers.enabled": 0,
             "train.learning_rate": min(0.003, max(0.00003, lr)),
             "sweep.train.learning_rate.min": 0.00003, "sweep.train.learning_rate.max": 0.003,
+            "train.gamma": 1, "sweep.train.gamma.enabled": 0,
+            "train.gae_lambda": config.getfloat("train", "gae_lambda", fallback=0.95),
             "train.entropy_schedule": "power_law", "train.ent_coef": 0, "train.anneal_ent_coef": 0,
             "train.beta0": config.getfloat("train", "beta0", fallback=0.02) if not legacy else 0.02,
             "train.beta_alpha": config.getfloat("train", "beta_alpha", fallback=0.5) if not legacy else 0.5,
@@ -236,8 +246,6 @@ class Cycle:
             "selfplay.eval_paragon_id": manifest["id"],
             "selfplay.eval_paragon_binary": ROOT / "scripts/evaluate_darkchess_paragons.py",
         }
-        for key in ("gamma", "gae_lambda"):
-            values["train." + key] = config.getfloat("train", key, fallback=0.995 if key == "gamma" else 0.95)
         return [f"--{key}={value}" for key, value in values.items()]
 
     def candidates(self, state):
@@ -270,6 +278,7 @@ class Cycle:
             "job_id": os.environ.get("SLURM_JOB_ID"), "step_id": os.environ.get("SLURM_STEP_ID"),
             "entropy_schedule": state["entropy_schedule"], "gpu_count": self.gpus,
             "parallel_trials": self.gpus, "controller_pid": os.getpid(),
+            "search_profile": SEARCH_PROFILE, "fixed_parameters": {"gamma": 1},
             "stop_gracefully": "touch " + str(self.directory / "STOP"), **extra})
 
     def run(self, max_seconds):
@@ -307,7 +316,7 @@ class Cycle:
             args = self.arguments(state, deadline - time.monotonic())
             self.status(state, "training")
             print(f'paragons cycle={state["cycle"]} count={len(state["paragons"])} hero={state["hero_id"]} threshold={state["threshold"]} parallel_trials={self.gpus}', flush=True)
-            child = subprocess.Popen([str(ROOT / "build/puffer_darkchess_paragons"), "sweep", *args],
+            child = subprocess.Popen([str(ROOT / "build" / TRAINER_NAME), "sweep", *args],
                                      cwd=ROOT, start_new_session=True)
             code = child.wait()
             child = None

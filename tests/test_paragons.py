@@ -37,7 +37,7 @@ class ParagonTests(unittest.TestCase):
         values[8 * observations + 4673 * 8] = index * 0.001
         weights.write_bytes(values.tobytes())
         config = folder / "config.ini"
-        config.write_text(f"[base]\nenv_name=darkchess\nobservation_size={observations}\n[policy]\nhidden_size=8\nnum_layers=1\n[train]\nlearning_rate=0.001\n")
+        config.write_text(f"[base]\nenv_name=darkchess\nobservation_size={observations}\n[policy]\nhidden_size=8\nnum_layers=1\n[train]\nlearning_rate=0.001\ngamma=0.99\n")
         return {"run_id": f"sweep_100_{index:04d}", "hidden": 8, "layers": 1,
                 "observation_size": observations, "weights": str(weights), "config": str(config),
                 "weights_sha256": matches.digest(weights)}
@@ -87,6 +87,19 @@ class ParagonTests(unittest.TestCase):
         self.assertIn("--train.entropy_schedule=power_law", args)
         self.assertIn("--sweep.max_runs=0", args)
         self.assertIn("--sweep.stop_score=0.9", args)
+        self.assertIn("--train.gamma=1", args)
+        self.assertIn("--sweep.train.gamma.enabled=0", args)
+
+    def test_fixed_discount_keeps_legacy_search_results_separate(self):
+        state = self.state()
+        legacy = self.cycle.directory / "cycles/cycle_0000/darkchess"
+        legacy.mkdir(parents=True)
+        (legacy / "sweep_old.ini").write_text("historical tuned-discount observation\n")
+        directory, _, _ = self.cycle.manifest(state)
+        self.assertNotEqual(directory / "darkchess", legacy)
+        self.assertIn(f"--sweep.resume_dir={directory / 'darkchess'}", self.cycle.arguments(state, 60))
+        self.assertEqual((legacy / "sweep_old.ini").read_text(), "historical tuned-discount observation\n")
+        self.assertEqual(list((directory / "darkchess").glob("*.ini")), [])
 
     def test_missing_paragon_cannot_qualify(self):
         state, row = self.state(), self.model(10)
@@ -185,9 +198,11 @@ class ParagonTests(unittest.TestCase):
         self.assertEqual(len({x["base.load_model_path"] for x in launches}), 3)
         self.assertEqual(len({x["sweep.resume_dir"] for x in launches}), 3)
         self.assertTrue(all(x["sweep.gpus"] == "6" and x["train.gpus"] == "1" for x in launches))
+        self.assertTrue(all(x["train.gamma"] == "1" and x["sweep.train.gamma.enabled"] == "0" for x in launches))
         status = json.loads((self.cycle.directory / "status.json").read_text())
         self.assertEqual(status["parallel_trials"], 6)
         self.assertEqual(status["gpu_count"], 6)
+        self.assertEqual(status["fixed_parameters"], {"gamma": 1})
 
     def test_native_resume_rejects_changed_pool_parent_or_encoding(self):
         source = self.root / "resume.c"
@@ -195,8 +210,8 @@ class ParagonTests(unittest.TestCase):
             'int compatible(const char* a,const char* b){Ini old={0},current={0};'
             'puf_ini_load_file(&old,a);puf_ini_load_file(&current,b);'
             'SweepParam p[]={{"train","total_timesteps"},{"train","learning_rate"},'
-            '{"train","gamma"},{"train","gae_lambda"},{"train","beta0"},{"train","beta_alpha"}};'
-            'float values[6],score,cost;int result=sweep_history_read(&old,&current,p,6,'
+            '{"train","gae_lambda"},{"train","beta0"},{"train","beta_alpha"}};'
+            'float values[5],score,cost;int result=sweep_history_read(&old,&current,p,5,'
             '"selfplay/paragon_min_score",values,&score,&cost);'
             'puf_ini_free(&old);puf_ini_free(&current);return result;}\n')
         binary = self.root / "resume.so"
@@ -228,6 +243,18 @@ class ParagonTests(unittest.TestCase):
             changed[section][key] = value
             with current.open("w") as stream: changed.write(stream)
             self.assertEqual(call(), -1, (section, key))
+        with current.open("w") as stream: config.write(stream)
+        for mode in ("different_fixed_value", "tuned", "missing_enabled"):
+            changed = configparser.ConfigParser(interpolation=None)
+            changed.read_dict(config)
+            if mode == "different_fixed_value":
+                changed["train"]["gamma"] = "0.99"
+            elif mode == "tuned":
+                changed["sweep.train.gamma"]["enabled"] = "1"
+            else:
+                del changed["sweep.train.gamma"]["enabled"]
+            with old.open("w") as stream: changed.write(stream)
+            self.assertEqual(call(), -1, mode)
 
 
 if __name__ == "__main__":

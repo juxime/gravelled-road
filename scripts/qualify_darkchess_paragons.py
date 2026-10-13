@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import time
 
-from darkchess_paragons import Cycle, ROOT
+from darkchess_paragons import Cycle, ROOT, SEARCH_PROFILE, TRAINER_NAME
 from evaluate_darkchess_paragons import atomic_json, digest
 
 
@@ -24,7 +24,7 @@ def main():
     if len(devices) < args.gpus:
         raise ValueError("Fewer visible CUDA devices than requested qualification trials")
     for device in devices[:args.gpus]:
-        subprocess.run([str(ROOT / "build/test_darkchess_paragons_cuda")], check=True,
+        subprocess.run([str(ROOT / "build/test_darkchess_paragons_gamma1_cuda")], check=True,
                        env=dict(os.environ, CUDA_VISIBLE_DEVICES=device))
     cycle = Cycle(gpus=args.gpus)
     state = cycle.load()
@@ -41,7 +41,7 @@ def main():
         "train.minibatch_size": 1024, "train.beta0": 0.08, "train.beta_alpha": 0.5,
         "selfplay.eval_paragon_games": 16,
     }
-    subprocess.run([str(ROOT / "build/puffer_darkchess_paragons"), "sweep", *sweep_args,
+    subprocess.run([str(ROOT / "build" / TRAINER_NAME), "sweep", *sweep_args,
                     *(f"--{key}={value}" for key, value in overrides.items())], cwd=ROOT, check=True)
     configs = list((logs / "darkchess").glob("sweep_*.ini"))
     if len(configs) != args.gpus:
@@ -52,6 +52,8 @@ def main():
         config.read(path)
         if config.getint("train", "gpus") != 1:
             raise ValueError("Each independent trial must use one GPU")
+        if config.getfloat("train", "gamma") != 1 or config.getint("sweep.train.gamma", "enabled") != 0:
+            raise ValueError("Discount must remain fixed at one in every trial")
         run = weights / "darkchess" / config["base"]["run_id"]
         initial = run / "0000000000000000.bin"
         if digest(initial) != digest(config["base"]["load_model_path"]):
@@ -72,6 +74,7 @@ def main():
     if {trial["gpu_offset"] for trial in trials} != set(range(args.gpus)):
         raise ValueError("Parallel trials did not use disjoint GPUs")
     result = {"passed": True, "gpu_count": args.gpus, "trials": trials,
+              "search_profile": SEARCH_PROFILE, "fixed_parameters": {"gamma": 1},
               "games": sum(trial["games"] for trial in trials), "paragons": len(state["paragons"]),
               "threshold_stopped_after_trials": len(trials), "checked_at_utc": time.time(),
               "job_id": os.environ.get("SLURM_JOB_ID"), "step_id": os.environ.get("SLURM_STEP_ID")}

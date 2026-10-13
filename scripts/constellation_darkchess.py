@@ -12,6 +12,8 @@ from pathlib import Path
 import subprocess
 import time
 
+from darkchess_paragons import cycle_name
+
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / ".deps/constellation-web"
 
@@ -26,7 +28,7 @@ def generate(args):
         registry = ROOT / "logs/darkchess_paragons/registry.json"
         if registry.exists():
             state = json.loads(registry.read_text())
-            logs = registry.parent / "cycles" / f'cycle_{state["cycle"]:04d}'
+            logs = registry.parent / "cycles" / cycle_name(state)
         else:
             logs = ROOT / "logs/darkchess_selfplay" if (ROOT / "logs/darkchess_selfplay/league.json").exists() else ROOT / "logs/darkchess_continuous"
     cache_path = ROOT / "resources/constellation/experiments.ini"
