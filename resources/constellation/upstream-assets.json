@@ -1,0 +1,77 @@
+[
+  {
+    "path": "resources/constellation/blur_100.fs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/blur_100.fs",
+    "sha256": "2dd9ad67a65e647bc30922d052bae2f4a7c72e6f47181abb97567187655a85e2"
+  },
+  {
+    "path": "resources/constellation/blur_100.vs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/blur_100.vs",
+    "sha256": "3301de326a1356e49704caa45fa55fa98911180977dd77f41117c1d6f20d5539"
+  },
+  {
+    "path": "resources/constellation/blur_330.fs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/blur_330.fs",
+    "sha256": "9ad534ca188fed7345655a045c24cc4c05ca7b57b91a6e1f17fd9e05d602c34c"
+  },
+  {
+    "path": "resources/constellation/blur_330.vs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/blur_330.vs",
+    "sha256": "62ae6d164fc5ec7bf1e2921ae1dbd994bbe4e79973532795d24b105d08363c40"
+  },
+  {
+    "path": "resources/constellation/point_particle_100.fs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/point_particle_100.fs",
+    "sha256": "87b87bb56faef649e4311daf6d7213c65d3d750dfb12940829e5e340919c8de6"
+  },
+  {
+    "path": "resources/constellation/point_particle_100.vs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/point_particle_100.vs",
+    "sha256": "03992e03cda096441c9013b9ea54a4a10006ca5697d7ab511379e8aa1e336028"
+  },
+  {
+    "path": "resources/constellation/point_particle_330.fs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/point_particle_330.fs",
+    "sha256": "a66140a17ff4c324b521fc2333acb4e976eea0b35227c2160fc763f4076cd60b"
+  },
+  {
+    "path": "resources/constellation/point_particle_330.vs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/point_particle_330.vs",
+    "sha256": "ac5e4d6f2cdda0d154b0861df22dc1eba158090ea4d9d3b38e1e4ca83731a3b4"
+  },
+  {
+    "path": "resources/constellation/puffer.rgs",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/constellation/puffer.rgs",
+    "sha256": "3e37da0651ac2cf401ba51c589cbee0b92065b2cd60b16dd3ce5c7863d4cbb57"
+  },
+  {
+    "path": "resources/shared/JetBrainsMono-SemiBold.ttf",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/shared/JetBrainsMono-SemiBold.ttf",
+    "sha256": "55987f26bab41b3fc9f13ce5ca9db9d99a75e3be4bba0f7341d3c026ff6e4706"
+  },
+  {
+    "path": "resources/shared/puffers.png",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/resources/shared/puffers.png",
+    "sha256": "080365914b8cf4eee37aa6ca07aecf7bc8f73ad3ab40131b059dbcbadc12339f"
+  },
+  {
+    "path": "vendor/glad.h",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/vendor/glad.h",
+    "sha256": "a5df615358fd5979654929f2c02eb21b1ad621e6624897de1062d92dace28017"
+  },
+  {
+    "path": "vendor/raygui.h",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/vendor/raygui.h",
+    "sha256": "358a641d756fb6f7d3cf289261c96afd454c7d53fc773996ec5e194c59d6ad03"
+  },
+  {
+    "path": "vendor/rcamera.h",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/vendor/rcamera.h",
+    "sha256": "18d148c6b608b678f316a251fe418c676f79eb4ac89c518de63e36f4ce7918f3"
+  },
+  {
+    "path": "vendor/KHR/khrplatform.h",
+    "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/vendor/KHR/khrplatform.h",
+    "sha256": "7b1e01aaa7ad8f6fc34b5c7bdf79ebf5189bb09e2c4d2e79fc5d350623d11e83"
+  }
+]

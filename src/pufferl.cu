@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +37,9 @@
 
 // Project
 #include "ini.h"
-
+#include "train_layout.h"
+#include "entropy_schedule.h"
+#include "sweep_resume.h"
 #ifdef PRECISION_FLOAT
 typedef float precision_t;
 constexpr bool USE_BF16 = false;
@@ -63,6 +66,10 @@ int grid_size(int N) {
 
 // Compile vs a single env: -DENV_HEADER=ocean/<env>/<env>.h or .cu (--cu)
 #include ENV_HEADER
+#ifdef PUFFER_DARKCHESS
+#include "ocean/darkchess/league_result.h"
+#include "ocean/darkchess/paragon_result.h"
+#endif
 
 typedef struct {
     float* data;
@@ -311,6 +318,8 @@ typedef struct {
     float vf_clip_coef;
     float vf_coef;
     float ent_coef;
+    float beta0, beta_alpha;
+    bool power_law_entropy;
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
     float gamma;
@@ -1498,18 +1507,20 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             cudaMemcpyDeviceToDevice, stream);
     }
     puf_stamp<<<1, 1, 0, stream>>>(st + TE_MID);
-
-    int batch_size = hypers->total_agents * hypers->horizon;
     int mb_segs = hypers->minibatch_size / hypers->horizon;
-    int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
-    int n_rows = (int)rollouts->observations.shape[0];
+    int primary_per_buffer = pufferl->vec->policy_layout[1];
+    int total_minibatches = puf_learner_minibatches(hypers->num_buffers,
+        primary_per_buffer, hypers->horizon, hypers->minibatch_size, hypers->replay_ratio);
+    int n_rows = primary_per_buffer * hypers->num_buffers;
     int Nmb = (int)pufferl->train_buf.mb_advantages.shape[0];
     int Tmb = (int)pufferl->train_buf.mb_advantages.shape[1];
     constexpr int ADV_THREADS = 64;
     int adv_grid = (Nmb + ADV_THREADS - 1) / ADV_THREADS;
     Policy* primary = &pufferl->policies[0];
     for (int mb = 0; mb < total_minibatches; ++mb) {
-        int dest_off = (mb * mb_segs) % n_rows;
+        int learner_off = (mb * mb_segs) % n_rows;
+        int dest_off = puf_learner_row(learner_off,
+            pufferl->vec->agents_per_buf, primary_per_buffer);
         TrainGraph graph = pufferl->train_buf;
         graph.mb_obs = slice_rows(rollouts->observations, dest_off, Nmb);
         graph.mb_actions = slice_rows(rollouts->actions, dest_off, Nmb);
@@ -1592,7 +1603,9 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     // load-bearing dead weight late in training; cosine-decay frees the policy
     // to commit harder on what it has already learned.
     float current_ent_coef = hypers->ent_coef;
-    if (hypers->anneal_ent_coef) {
+    if (hypers->power_law_entropy) {
+        current_ent_coef = puf_power_law_beta(hypers->beta0, hypers->beta_alpha, current_epoch);
+    } else if (hypers->anneal_ent_coef) {
         float ent_min = hypers->min_ent_coef_ratio * hypers->ent_coef;
         current_ent_coef = cosine_annealing(
             hypers->ent_coef, ent_min, current_epoch, total_epochs);
@@ -1600,9 +1613,10 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     // Host write + H2D stay outside the graph; device ptr is what kernels read.
     cudaMemcpyAsync(pufferl->ppo_bufs.ent_coef, &current_ent_coef,
         sizeof(float), cudaMemcpyHostToDevice, train_stream);
-
     int slot = hypers->async ? pufferl->async_ready_slot : 0;
-    int total_minibatches = hypers->replay_ratio * batch_size / hypers->minibatch_size;
+    int total_minibatches = puf_learner_minibatches(hypers->num_buffers,
+        pufferl->vec->policy_layout[1], hypers->horizon,
+        hypers->minibatch_size, hypers->replay_ratio);
     bool first = hypers->cudagraphs && pufferl->train_cudagraph[slot] == NULL;
     profile_begin("train_forward_backward", hypers->profile);
     if (first) {
@@ -1796,6 +1810,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .vf_clip_coef = puf_ini_get(ini, "train", "vf_clip_coef"),
         .vf_coef = puf_ini_get(ini, "train", "vf_coef"),
         .ent_coef = puf_ini_get(ini, "train", "ent_coef"),
+        .beta0 = puf_ini_get(ini, "train", "beta0"),
+        .beta_alpha = puf_ini_get(ini, "train", "beta_alpha"),
+        .power_law_entropy = !strcmp(puf_ini_get_str(ini, "train", "entropy_schedule"), "power_law"),
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
         .gamma = puf_ini_get(ini, "train", "gamma"),
@@ -1822,7 +1839,12 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     pufferl->hypers = hypers;
     snprintf(pufferl->env_name, sizeof(pufferl->env_name), "%s", PUFFER_ENV_NAME);
 
-    cudaSetDevice(hypers.gpu_id);
+    cudaError_t device_error = cudaSetDevice(hypers.gpu_id);
+    if (device_error != cudaSuccess) {
+        fprintf(stderr, "CUDA device %d is unavailable: %s\n", hypers.gpu_id,
+            cudaGetErrorString(device_error));
+        exit(1);
+    }
     cublas_init_handle();
 
     if (hypers.world_size > 1) {
@@ -1913,6 +1935,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     int num_layers = hypers.num_layers;
     int decoder_output_size = is_continuous ? num_action_heads : act_n;
     int minibatch_segments = hypers.minibatch_size / hypers.horizon;
+    assert((vec->policy_layout[1] == vec->agents_per_buf
+        || vec->policy_layout[1] % minibatch_segments == 0)
+        && "historical self-play requires minibatch rows to divide learner rows per buffer");
     int B_TT = minibatch_segments * hypers.horizon;
     int horizon = hypers.horizon;
     int agents_per_buf = total_agents / num_buffers;
@@ -2505,6 +2530,61 @@ typedef struct {
     float step_points[TRAIN_RESULT_MAX_POINTS];
 } TrainResult;
 
+#ifdef PUFFER_DARKCHESS
+template<typename Result>
+static Result darkchess_external_eval(Ini* ini, const char* weights, const char* report,
+        const char* prefix, uint32_t magic) {
+    extern char** environ;
+    const char* suffixes[] = {"games", "seed", "threads", "binary", "manifest", "id"};
+    char keys[6][96];
+    for (int i = 0; i < 6; i++) snprintf(keys[i], sizeof(keys[i]), "%s_%s", prefix, suffixes[i]);
+    char hidden[32], layers[32], games[32], seed[32], threads[32], fd_arg[32];
+    snprintf(hidden, sizeof(hidden), "%d", (int)puf_ini_get(ini, "policy", "hidden_size"));
+    snprintf(layers, sizeof(layers), "%d", (int)puf_ini_get(ini, "policy", "num_layers"));
+    snprintf(games, sizeof(games), "%d", (int)puf_ini_get(ini, "selfplay", keys[0]));
+    snprintf(seed, sizeof(seed), "%d", (int)puf_ini_get(ini, "selfplay", keys[1]));
+    snprintf(threads, sizeof(threads), "%d", (int)puf_ini_get(ini, "selfplay", keys[2]));
+    const char* binary = puf_ini_get_str(ini, "selfplay", keys[3]);
+    const char* manifest = puf_ini_get_str(ini, "selfplay", keys[4]);
+    const char* league_id = puf_ini_get_str(ini, "selfplay", keys[5]);
+    assert(strcmp(manifest, "None") && strlen(league_id) == 64);
+    int pipefd[2];
+    assert(sizeof(Result) <= PIPE_BUF);
+    assert(pipe(pipefd) == 0);
+    snprintf(fd_arg, sizeof(fd_arg), "%d", pipefd[1]);
+    char* args[] = {(char*)binary, (char*)weights, hidden, layers, (char*)manifest,
+        games, seed, threads, (char*)report, fd_arg, NULL};
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+    pid_t pid;
+    int error = posix_spawnp(&pid, binary, &actions, NULL, args, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error) { fprintf(stderr, "Cannot start league evaluation: %s\n", strerror(error)); exit(1); }
+    close(pipefd[1]);
+    int status;
+    pid_t done;
+    do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+    Result result = {0};
+    ssize_t bytes = read(pipefd[0], &result, sizeof(result));
+    close(pipefd[0]);
+    assert(done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0
+        && bytes == (ssize_t)sizeof(result) && result.magic == magic
+        && result.opponents > 0 && result.games_per_opponent == atoi(games)
+        && !strcmp(result.league_id, league_id)
+        && "Neural opponent evaluation failed or returned a different league identity");
+    return result;
+}
+
+static DCLeagueResult darkchess_league_eval(Ini* ini, const char* weights, const char* report) {
+    DCLeagueResult result = darkchess_external_eval<DCLeagueResult>(ini, weights, report,
+        "eval_league", DC_LEAGUE_MAGIC);
+    assert(result.opponents <= DC_LEAGUE_MAX && isfinite(result.score)
+        && result.score >= 0 && result.score <= 1);
+    return result;
+}
+#endif
+
 #define EVAL_RENDER 0
 #define EVAL_SCORE 1
 #define EVAL_MATCH 2
@@ -2544,15 +2624,13 @@ const char* selfplay_sample(Selfplay* sp) {
     return sp->pool[idx];
 }
 
-typedef struct {
-    char section[64];
-    char key[64];
-} SweepParam;
-
 extern char** environ;
 
+static volatile sig_atomic_t sweep_stop_requested = 0;
+static void sweep_request_stop(int) { sweep_stop_requested = 1; }
+
 typedef struct {
-    int run;
+    long run;
     int random;
     int gp_obs;
     int pareto;
@@ -2580,6 +2658,10 @@ void run_sweep(Ini* ini, const char* exe_path) {
         if (strncmp(dict->name, "sweep.", 6) != 0) {
             continue;
         }
+        // Environment overlays can disable inherited search dimensions (e.g.
+        // global entropy when an environment supplies per-episode weights).
+        DictItem* enabled = dict_find(dict, "enabled");
+        if (enabled && enabled->value == 0) continue;
         const char* path = dict->name + 6;
         const char* dot = strrchr(path, '.');
         assert(dot && dot != path && dot[1]
@@ -2640,11 +2722,11 @@ void run_sweep(Ini* ini, const char* exe_path) {
     int use_logit = strcmp(metric_dist, "logit") == 0;
     float max_cost = puf_ini_get(ini, "sweep", "max_suggestion_cost");
     float early_stop_quantile = puf_ini_get(ini, "sweep", "early_stop_quantile");
-    assert(max_runs >= 1 && "sweep.max_runs must be >= 1");
+    assert(max_runs >= 0 && "sweep.max_runs must be >= 0 (0 is unlimited)");
     assert(downsample >= 1 && downsample <= TRAIN_RESULT_MAX_POINTS
         && "sweep.downsample must be in [1, TRAIN_RESULT_MAX_POINTS]");
-    int success_cap = (int)fmaxf((float)(max_runs * downsample * 2), 8192.0f);
-
+    int success_cap = puf_ini_get(ini, "sweep", "history_capacity");
+    assert(success_cap >= 16 && success_cap <= 65536);
     // GPU packing: each trial is a full train (launch_train) that may itself
     // use train.gpus for NCCL DP. Concurrent trials = sweep_gpus / train_gpus
     // on disjoint blocks [0,W), [W,2W), ...  e.g. 8 GPUs, train.gpus=2 → 4 trials.
@@ -2686,18 +2768,82 @@ void run_sweep(Ini* ini, const char* exe_path) {
     float* samples = (float*)calloc((parallel + 1) * space->num, sizeof(float));
     SweepJob* jobs = (SweepJob*)calloc(parallel, sizeof(SweepJob));
     int failed_workers = 0;
-    int next_run_id = 0;
-    int completed = 0;
+    long next_run_id = 0;
+    long completed = 0;
     int active = 0;
+    const char* resume_dir = puf_ini_get_str(ini, "sweep", "resume_dir");
+    const char* resume_metric = puf_ini_get_str(ini, "sweep", "resume_metric");
+    if (strcmp(resume_dir, "None")) {
+        assert(downsample == 1 && strcmp(resume_metric, "None")
+            && "INI resume requires downsample=1 and an explicit final metric");
+        struct dirent** entries = NULL;
+        int n = scandir(resume_dir, &entries, sweep_ini_filter, alphasort);
+        if (n < 0) { perror("sweep resume directory"); exit(1); }
+        long resumed_trials = 0;
+        for (int i = 0; i < n; i++) {
+            char path[4096];
+            snprintf(path, sizeof(path), "%s/%s", resume_dir, entries[i]->d_name);
+            Ini old = {0};
+            puf_ini_load_file(&old, path);
+            float score, cost;
+            int valid = sweep_history_read(&old, ini, params, n_params,
+                resume_metric, samples, &score, &cost);
+            if (valid < 0) {
+                fprintf(stderr, "incompatible sweep history: %s\n", path);
+                exit(1);
+            }
+            if (valid) {
+                for (int p = 0; p < n_params; p++) {
+                    samples[p] = space_normalize(&space->spaces[p], samples[p]);
+                    if (!isfinite(samples[p]) || fabsf(samples[p]) > 1.00001f) {
+                        fprintf(stderr, "out-of-range sweep history: %s\n", path);
+                        exit(1);
+                    }
+                    samples[p] = fmaxf(-1, fminf(1, samples[p]));
+                }
+                protein_sweep_observe(protein, samples, score, cost, 0);
+                resumed_trials++;
+                const char* old_id = puf_ini_get_str(&old, "base", "run_id");
+                const char* suffix = strrchr(old_id, '_');
+                char* end = NULL;
+                long old_number = suffix ? strtol(suffix + 1, &end, 10) : -1;
+                if (suffix && end && !*end && old_number >= 0 && old_number < LONG_MAX
+                        && old_number >= next_run_id) next_run_id = old_number + 1;
+                if (next_run_id < resumed_trials) next_run_id = resumed_trials;
+            }
+            puf_ini_free(&old);
+            free(entries[i]);
+        }
+        free(entries);
+        // Refit the surrogate from observations rather than repeating warmup.
+        protein->suggestion_idx = (int)fmin((double)resumed_trials, 1000000000.0);
+        curandSetGeneratorOffset(protein->sobol,
+            protein->rng_seed + (unsigned long long)resumed_trials);
+        printf("sweep resumed=%ld retained=%d next_run=%ld directory=%s\n",
+            resumed_trials, protein->succ_n, next_run_id, resume_dir);
+        fflush(stdout);
+    }
+    double start_time = wall_clock();
+    double max_seconds = puf_ini_get(ini, "sweep", "max_seconds");
+    double stop_score = puf_ini_get(ini, "sweep", "stop_score");
+    const char* stop_file = puf_ini_get_str(ini, "sweep", "stop_file");
+    assert(max_seconds >= 0 && isfinite(stop_score));
+    sweep_stop_requested = 0;
+    struct sigaction stop_action = {}, old_action = {};
+    stop_action.sa_handler = sweep_request_stop;
+    sigemptyset(&stop_action.sa_mask);
+    assert(sigaction(SIGUSR1, &stop_action, &old_action) == 0);
     // Free-list: slot i owns GPUs [i*train_gpus, (i+1)*train_gpus). Refill as
     // soon as any trial exits (waitpid -1), so finished GPUs are never idle
     // while more runs remain.
-    while (completed < max_runs || active > 0) {
+    while ((!sweep_stop_requested && (!max_runs || completed < max_runs)) || active > 0) {
+        if ((max_seconds > 0 && wall_clock() - start_time >= max_seconds)
+                || (strcmp(stop_file, "None") && access(stop_file, F_OK) == 0))
+            sweep_stop_requested = 1;
         for (int i = 0; i < parallel; i++) {
-            if (jobs[i].pid || completed + active >= max_runs) {
+            if (jobs[i].pid || sweep_stop_requested || (max_runs && completed + active >= max_runs)) {
                 continue;
             }
-
             ProteinSweepInfo info = {0};
             if (!next_run_id) {
                 for (int j = 0; j < space->num; j++) {
@@ -2735,10 +2881,9 @@ void run_sweep(Ini* ini, const char* exe_path) {
                 puf_ini_put(ini, key, buf);
             }
             char run_id[128];
-            snprintf(run_id, sizeof(run_id), "sweep_%ld_%04d",
+            snprintf(run_id, sizeof(run_id), "sweep_%ld_%04ld",
                 (long)(1000.0 * wall_clock()), job.run);
             puf_ini_put(ini, "base.run_id", run_id);
-
             // Spawn train: result pipe + full ini as section.key=value argv.
             // Child may NCCL-fork again if train.gpus > 1.
             int pipefd[2];
@@ -2798,10 +2943,10 @@ void run_sweep(Ini* ini, const char* exe_path) {
         if (!active) {
             break;
         }
-
         // Reap one finished worker and feed protein (curve points or a fail obs).
         int status = 0;
-        pid_t done = waitpid(-1, &status, 0);
+        pid_t done;
+        do { done = waitpid(-1, &status, 0); } while (done < 0 && errno == EINTR);
         assert(done > 0 && "sweep waitpid failed");
         SweepJob* job = NULL;
         for (int j = 0; j < parallel; j++) {
@@ -2815,27 +2960,35 @@ void run_sweep(Ini* ini, const char* exe_path) {
         close(job->fd);
         job->pid = 0;
         active--;
-
         if (nread != (int)sizeof(job->result)
                 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            fprintf(stderr, "sweep worker run=%d failed; marking sample bad\n",
+            fprintf(stderr, "sweep worker run=%ld failed; marking sample bad\n",
                 job->run);
             protein_sweep_observe(protein, job->sample, NAN, max_cost, 1);
-            assert(++failed_workers <= 1000 && "too many failed sweep workers");
+            assert(++failed_workers <= 10 && "ten consecutive failed sweep workers");
             continue;
         }
+        failed_workers = 0;
         // points[]: learning-curve downsample, or 1 final score (e.g. selfplay).
         for (int pi = 0; pi < job->result.points; pi++) {
             protein_sweep_observe(protein, job->sample,
                 job->result.scores[pi], job->result.costs[pi], 0);
         }
-        printf("sweep run=%d score=%.4f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d\n",
+        printf("sweep run=%ld score=%.4f cost=%.2f steps=%.0f random=%d gp_obs=%d pareto=%d\n",
             job->run, job->result.score, job->result.cost, job->result.steps,
             job->random, job->gp_obs, job->pareto);
+        fflush(stdout);
         completed++;
+        if (stop_score >= 0 && direction * job->result.score >= direction * stop_score) {
+            printf("sweep target reached score=%.6f target=%.6f\n", job->result.score, stop_score);
+            sweep_stop_requested = 1;
+        }
     }
+    printf("sweep stopped completed_this_segment=%ld stop_requested=%d\n",
+        completed, (int)sweep_stop_requested);
+    fflush(stdout);
+    sigaction(SIGUSR1, &old_action, NULL);
 }
-
 // Sweep objective: bare names → env/<name>; keys with '/' used as-is.
 static void sweep_metric_key(Ini* ini, char* buf, size_t n) {
     const char* metric = puf_ini_get_str(ini, "sweep", "metric");
@@ -2858,9 +3011,11 @@ static EvalResult eval_loop(Ini* ini, PuffeRL* p, int mode, int verbose,
     while (true) {
         if (render) {
             puf_render(p->vec->envs);
+#ifndef PUFFER_HEADLESS
             if (WindowShouldClose()) {
                 return result;
             }
+#endif
         }
         rollouts(p);
         Dict el = {0};
@@ -3025,8 +3180,21 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         mkdir_p(checkpoint_dir);
         mkdir_p(log_dir);
     }
-
     PuffeRL* pufferl = create_pufferl(ini, ctx);
+    char initial_path[4096];
+    const char* initial_model = puf_checkpoint_path_key(ini, "load_model_path", initial_path, sizeof(initial_path));
+    if (initial_model) {
+        struct stat st;
+        long expected = numel(pufferl->policies[0].master_weights.shape) * sizeof(float);
+        assert(stat(initial_model, &st) == 0 && st.st_size == expected
+            && "Initial training checkpoint must exactly match the policy architecture");
+        pufferl_load_policy(pufferl, 0, initial_model);
+        if (pufferl->hypers.async) {
+            puf_copy(&pufferl->actor_param, &pufferl->policies[0].param, pufferl->default_stream);
+            cudaStreamSynchronize(pufferl->default_stream);
+        }
+        printf("training initialized from %s; optimizer state starts fresh\n", initial_model);
+    }
     Selfplay selfplay = {0};
     if (use_selfplay) {
         char initial_checkpoint[4096];
@@ -3152,9 +3320,12 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         dict_set(&new_log, "agent_steps", (double)global_step * pufferl->hypers.world_size);
         dict_set(&new_log, "uptime", now - pufferl->start_time);
         dict_set(&new_log, "epoch", (double)pufferl->epoch);
+        if (pufferl->hypers.power_law_entropy) {
+            dict_set(&new_log, "train/entropy_beta", puf_power_law_beta(
+                pufferl->hypers.beta0, pufferl->hypers.beta_alpha, pufferl->epoch - 1));
+        }
 
         vec_log(pufferl->vec, &new_log, 1);
-
         float losses_host[NUM_LOSSES];
         cudaMemcpy(losses_host, pufferl->losses, sizeof(losses_host),
             cudaMemcpyDeviceToHost);
@@ -3240,8 +3411,13 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     long bot_games = use_selfplay ? puf_ini_get(ini, "selfplay", "eval_bot_games") : 0;
     int max_opp = use_selfplay ? puf_ini_get(ini, "selfplay", "eval_pool_size") : 0;
     long pool_games = use_selfplay ? puf_ini_get(ini, "selfplay", "eval_games") : 0;
-    int bot_ladder = use_selfplay && bot_games > 0 && final_checkpoint[0];
-    int pool_eval = !bot_ladder && use_selfplay && max_opp > 0
+    int league_eval = 0, paragon_eval = 0;
+#ifdef PUFFER_DARKCHESS
+    paragon_eval = use_selfplay && puf_ini_get(ini, "selfplay", "eval_paragon_games") > 0 && final_checkpoint[0];
+    league_eval = !paragon_eval && use_selfplay && puf_ini_get(ini, "selfplay", "eval_league_games") > 0 && final_checkpoint[0];
+#endif
+    int bot_ladder = !paragon_eval && !league_eval && use_selfplay && bot_games > 0 && final_checkpoint[0];
+    int pool_eval = !paragon_eval && !league_eval && !bot_ladder && use_selfplay && max_opp > 0
         && pool_games > 0 && final_checkpoint[0];
     long eval_episodes = puf_ini_get(ini, "base", "eval_episodes");
     int eval_epoch = (int)pufferl->epoch;
@@ -3253,7 +3429,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     // child vec workers in BUF_RUNNING/BUF_WAITING while rank 0 waitpid()s
     // (and previously poisoned rank-0 CUDA graphs if children exited early).
     close_pufferl(pufferl);
-    if (ctx->artifact_owner && !bot_ladder && !pool_eval && eval_episodes > 0
+    if (ctx->artifact_owner && !paragon_eval && !league_eval && !bot_ladder && !pool_eval && eval_episodes > 0
             && eval_ckpt[0]) {
         puf_ini_put(ini, "base.load_model_path", eval_ckpt);
         TrainContext eval_ctx = {
@@ -3269,18 +3445,63 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         result.score = result.scores[result.points - 1] = r.score;
         close_pufferl(ep);
     }
-
     char log_path[4096];
     snprintf(log_path, sizeof(log_path), "%s/%s.ini", log_dir, run_id);
+    char pending_log_path[4128];
+    snprintf(pending_log_path, sizeof(pending_log_path), "%s.pending", log_path);
     if (ctx->artifact_owner) {
-        FILE* fp = fopen(log_path, "w");
+        FILE* fp = fopen(pending_log_path, "w");
         assert(fp && "failed to open log for writing");
         fprintf(fp, "# PufferLib log v1\n");
         puf_ini_write(fp, ini);
         fclose(fp);
     }
-
-    // Final Protein point (points=1): bot ladder > pool match > train curve.
+    // A shared neural evaluation pool gives trials a comparable self-play objective.
+#ifdef PUFFER_DARKCHESS
+    if (paragon_eval && ctx->artifact_owner) {
+        char report[4096];
+        snprintf(report, sizeof(report), "%s/paragon_eval.json", checkpoint_dir);
+        double started = wall_clock();
+        DCParagonResult r = darkchess_external_eval<DCParagonResult>(ini, final_checkpoint, report,
+            "eval_paragon", DC_PARAGON_MAGIC);
+        assert(isfinite(r.minimum) && isfinite(r.mean) && isfinite(r.hero)
+            && r.minimum >= 0 && r.minimum <= r.mean && r.mean <= 1
+            && r.hero >= r.minimum && r.hero <= 1);
+        result.score = result.scores[0] = (float)r.minimum;
+        result.points = 1;
+        result.costs[0] = result.cost;
+        result.step_points[0] = result.steps;
+        dict_set(&last_log, "selfplay/paragon_min_score", r.minimum);
+        dict_set(&last_log, "selfplay/paragon_mean_score", r.mean);
+        dict_set(&last_log, "selfplay/paragon_hero_score", r.hero);
+        dict_set(&last_log, "selfplay/paragon_opponents", r.opponents);
+        dict_set(&last_log, "selfplay/paragon_games", (double)r.opponents * r.games_per_opponent);
+        dict_set(&last_log, "selfplay/paragon_eval_seconds", wall_clock() - started);
+        printf("paragon_eval min=%.6f mean=%.6f hero=%.6f opponents=%d games=%d id=%s\n",
+            r.minimum, r.mean, r.hero, r.opponents, r.opponents * r.games_per_opponent, r.league_id);
+    } else if (league_eval && ctx->artifact_owner) {
+        char report[4096];
+        snprintf(report, sizeof(report), "%s/league_eval.json", checkpoint_dir);
+        double started = wall_clock();
+        DCLeagueResult match_result = darkchess_league_eval(ini, final_checkpoint, report);
+        result.score = result.scores[0] = (float)match_result.score;
+        result.points = 1;
+        result.costs[0] = result.cost;
+        result.step_points[0] = result.steps;
+        dict_set(&last_log, "selfplay/league_score", match_result.score);
+        dict_set(&last_log, "selfplay/league_games", match_result.opponents * match_result.games_per_opponent);
+        dict_set(&last_log, "selfplay/league_eval_seconds", wall_clock() - started);
+        for (int i = 0; i < match_result.opponents; i++) {
+            DCLeagueOpponentResult r = match_result.results[i];
+            char key[96];
+            snprintf(key, sizeof(key), "selfplay/league_opponent_%d_score", i);
+            dict_set(&last_log, key, (r.wins + 0.5 * r.draws) / match_result.games_per_opponent);
+        }
+        printf("selfplay_league score=%.6f opponents=%d games=%d id=%s\n",
+            result.score, match_result.opponents, match_result.opponents * match_result.games_per_opponent,
+            match_result.league_id);
+    } else
+#endif
     if (bot_ladder && ctx->artifact_owner) {
         puf_ini_put(ini, "base.load_model_path", final_checkpoint);
         puf_ini_put(ini, "env.num_agents", "1");
@@ -3366,10 +3587,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     if (ctx->artifact_owner) {
         assert(log_history.size == 0 || dict_find(&last_log, target_key));
         puf_log_history_add(&log_history, &last_log);
-        FILE* fp = fopen(log_path, "a");
+        FILE* fp = fopen(pending_log_path, "a");
         assert(fp && "failed to open log for writing");
         fprintf(fp, "\n[metrics]\n");
-
         // Last snapshot keys (train + selfplay eval overlays).
         if (log_history.size > 0) {
             int metric_points = points;
@@ -3389,7 +3609,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             }
             free(out);
         }
-        fclose(fp);
+        assert(fflush(fp) == 0 && fsync(fileno(fp)) == 0);
+        assert(fclose(fp) == 0);
+        assert(rename(pending_log_path, log_path) == 0);
     }
     for (int i = 0; i < log_history.size; i++) {
         dict_clear(&log_history.items[i]);
@@ -3538,12 +3760,19 @@ int main(int argc, char** argv) {
     }
     Ini ini = {0};
     puf_ini_load_env(&ini, PUFFER_ENV_NAME, ini_argc, ini_argv);
+#ifdef PUF_ENT_COEF_OBS_INDEX
+    assert(puf_ini_get(&ini, "train", "ent_coef") == 0
+        && puf_ini_get(&ini, "train", "anneal_ent_coef") == 0
+        && "This environment uses per-episode entropy coefficients; set global entropy/annealing to zero");
+#endif
     if (model) {
         puf_ini_put(&ini, "base.load_model_path", model);
     }
     TrainContext ctx = {.world_size = 1, .artifact_owner = 1};
     int render = !headless;
-
+#ifdef PUFFER_HEADLESS
+    render = 0;
+#endif
     if (strcmp(mode, "train") == 0) {
         launch_train(&ini);
     } else if (strcmp(mode, "sweep") == 0) {

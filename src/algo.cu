@@ -1310,6 +1310,8 @@ struct PPOKernelArgs {
     int num_atns;
     float clip_coef, vf_clip_coef, vf_coef;
     const float* ent_coef;  // device ptr — host by-value bakes into CUDA graphs
+    const precision_t* observations; // rollout-aligned, after minibatch slicing
+    int observation_stride;
     int T_seq, A_total, N;
     bool is_continuous;
 };
@@ -1498,6 +1500,11 @@ __global__ void ppo_loss_compute(
         float ret = to_float(g.returns[nt]);
         float val_pred = to_float(a.values_pred[logits_base]);
         float ent_coef = *a.ent_coef;
+#ifdef PUF_ENT_COEF_OBS_INDEX
+        // Per-episode coefficients must be read from the sampled transition,
+        // never from the environment's current (possibly already reset) game.
+        ent_coef = to_float(a.observations[nt * a.observation_stride + PUF_ENT_COEF_OBS_INDEX]);
+#endif
         float d_entropy_term = inv_NT * (-ent_coef);
         float logratio = a.grad_values_pred[nt] - to_float(g.old_logprobs[nt]);
         float ratio = __expf(logratio);
@@ -1524,6 +1531,7 @@ __global__ void ppo_loss_compute(
         }
         float d_new_logp = d_ratio * ratio;
         float total_entropy = 0.0f;
+        float uniform_log_count = 0.0f;
 
         if (a.is_continuous) {
             for (int h = 0; h < a.num_atns; ++h) {
@@ -1549,6 +1557,12 @@ __global__ void ppo_loss_compute(
             int logits_offset = 0;
             for (int h = 0; h < a.num_atns; ++h) {
                 int A = a.act_sizes[h];
+#if defined(PUF_ENT_COEF_OBS_INDEX) || defined(PUF_ENTROPY_UNIFORM_KL)
+                int legal_count = 0;
+                for (int j = 0; j < A; ++j)
+                    legal_count += to_float(a.action_mask[at_base + logits_offset + j]) > 0.0f;
+                uniform_log_count += logf((float)(legal_count > 0 ? legal_count : 1));
+#endif
 #ifdef PUFFER_NETHACK
                 if (!nethack_head_used(verb, h)) {
                     for (int j = 0; j < A; ++j) {
@@ -1589,7 +1603,7 @@ __global__ void ppo_loss_compute(
         }
 
         float thread_loss = (pg_loss + a.vf_coef * v_loss
-            - ent_coef * total_entropy) * inv_NT;
+            + ent_coef * (uniform_log_count - total_entropy)) * inv_NT;
 
         block_losses[LOSS_PG][tid] = pg_loss * inv_NT;
         block_losses[LOSS_VF][tid] = v_loss * inv_NT;
@@ -1657,6 +1671,8 @@ void ppo_loss_fwd_bwd(
         .clip_coef = clip_coef, .vf_clip_coef = vf_clip_coef,
         .vf_coef = vf_coef,
         .ent_coef = ent_coef,
+        .observations = graph.mb_obs.data,
+        .observation_stride = (int)graph.mb_obs.shape[2],
         .T_seq = T, .A_total = A_total, .N = N,
         .is_continuous = is_continuous,
     };

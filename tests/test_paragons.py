@@ -1,0 +1,223 @@
+"""Archive retention, per-opponent promotion, old/new encodings and IPC."""
+from array import array
+import configparser
+import ctypes
+import json
+import math
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import darkchess_paragons as cycles
+import evaluate_darkchess_paragons as matches
+from convert_darkchess_policy import convert, fp32
+
+
+class ParagonTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.cycle = cycles.Cycle(self.root / "state", self.root / "archive")
+
+    def model(self, index, observations=899):
+        folder = self.root / f"model{index}"
+        folder.mkdir(exist_ok=True)
+        count = 8 * (observations + 4674) + 3 * 8 * 8
+        weights = folder / "weights.bin"
+        values = array("f", [0] * count)
+        # A different value-head weight distinguishes model hashes without
+        # changing the (uniform) policy used in the paired-game test.
+        values[8 * observations + 4673 * 8] = index * 0.001
+        weights.write_bytes(values.tobytes())
+        config = folder / "config.ini"
+        config.write_text(f"[base]\nenv_name=darkchess\nobservation_size={observations}\n[policy]\nhidden_size=8\nnum_layers=1\n[train]\nlearning_rate=0.001\n")
+        return {"run_id": f"sweep_100_{index:04d}", "hidden": 8, "layers": 1,
+                "observation_size": observations, "weights": str(weights), "config": str(config),
+                "weights_sha256": matches.digest(weights)}
+
+    def state(self, count=4):
+        paragons = [self.cycle.freeze(self.model(i), i, "initial opponent") for i in range(count)]
+        state = {"format": 1, "cycle": 0, "threshold": 0.9, "paragons": paragons,
+                 "hero_id": paragons[-1]["paragon_id"], "promotions": [], "retention": "all",
+                 "games_per_opponent": 4, "confirmation_games_per_opponent": 20,
+                 "threads": 1, "seed": 73, "entropy_schedule": "beta0 / (1 + epoch)^beta_alpha"}
+        matches.atomic_json(self.cycle.registry, state)
+        return state
+
+    def confirmation(self, state, row, scores):
+        _, _, manifest = self.cycle.manifest(state)
+        opponents = []
+        for p, score in zip(state["paragons"], scores):
+            wins = round(score * 20)
+            white = wins // 2
+            black = wins - white
+            opponents.append({"paragon_id": p["paragon_id"], "weights_sha256": p["weights_sha256"],
+                              "wins": wins, "draws": 0, "losses": 20-wins, "score": wins/20,
+                              "invalids": 0, "white": [white, 0, 10-white], "black": [black, 0, 10-black]})
+        return manifest, {"league_id": manifest["id"], "candidate_sha256": row["weights_sha256"],
+                          "games_per_opponent": 20, "opponents": opponents,
+                          "minimum_score": min(scores), "mean_score": sum(scores)/len(scores),
+                          "hero_score": scores[-1]}
+
+    def test_high_average_cannot_hide_a_weak_opponent(self):
+        state, row = self.state(), self.model(10)
+        manifest, report = self.confirmation(state, row, [1, 1, 1, 0.85])
+        self.assertGreater(report["mean_score"], 0.9)
+        self.assertFalse(self.cycle.promote(row, state, manifest, report, self.root / "proof.json"))
+        self.assertEqual(len(self.cycle.load()["paragons"]), 4)
+
+    def test_promotion_retains_every_paragon_and_changes_cycle_identity(self):
+        state, row = self.state(), self.model(10)
+        old_ids = [p["paragon_id"] for p in state["paragons"]]
+        manifest, report = self.confirmation(state, row, [0.9]*4)
+        self.assertTrue(self.cycle.promote(row, state, manifest, report, self.root / "proof.json"))
+        current = self.cycle.load()
+        self.assertEqual(current["cycle"], 1)
+        self.assertEqual([p["paragon_id"] for p in current["paragons"][:4]], old_ids)
+        self.assertEqual(current["hero_id"], current["paragons"][-1]["paragon_id"])
+        self.assertNotEqual(self.cycle.manifest(current)[2]["id"], manifest["id"])
+        args = self.cycle.arguments(current, 500)
+        self.assertIn("--train.entropy_schedule=power_law", args)
+        self.assertIn("--sweep.max_runs=0", args)
+        self.assertIn("--sweep.stop_score=0.9", args)
+
+    def test_missing_paragon_cannot_qualify(self):
+        state, row = self.state(), self.model(10)
+        manifest, report = self.confirmation(state, row, [1]*4)
+        report["opponents"].pop()
+        with self.assertRaisesRegex(ValueError, "every archived"):
+            self.cycle.promote(row, state, manifest, report, self.root / "proof.json")
+
+    def test_archive_larger_than_eight_and_mixed_observation_formats(self):
+        opponents = []
+        for i in range(10):
+            p = self.model(i, 901 if i % 2 else 899)
+            p["paragon_id"] = f"p{i:04d}"
+            opponents.append(p)
+        manifest = matches.make_manifest(opponents, "p0009")
+        path = self.root / "manifest.json"; matches.atomic_json(path, manifest)
+        row = self.model(11)
+        report = matches.evaluate(row["weights"], 8, 1, path, 4, 73, 2, self.root / "result.json")
+        self.assertEqual(len(report["opponents"]), 10)
+        self.assertEqual(report["total_games"], 40)
+        self.assertEqual(report["minimum_score"], 0.5)
+        self.assertEqual(report["hero_score"], 0.5)
+
+    def test_beta_input_conversion_preserves_encoder_and_later_weights(self):
+        rng = random.Random(91)
+        count = 8 * (901 + 4674) + 3 * 8 * 8
+        old = array("f", [rng.uniform(-0.1, 0.1) for _ in range(count)])
+        source, target = self.root / "old.bin", self.root / "new.bin"
+        source.write_bytes(old.tobytes())
+        convert(source, target, 8, 1)
+        new = array("f"); new.frombytes(target.read_bytes())
+        self.assertEqual(new[8*899:], old[8*901:])
+        beta = fp32(0.001); log_beta = fp32(math.log(beta))
+        for _ in range(10):
+            observation = [rng.uniform(-1, 1) for _ in range(898)] + [1]
+            legacy = observation + [log_beta, beta]
+            for row in range(8):
+                a = sum(x*y for x, y in zip(old[row*901:(row+1)*901], legacy))
+                b = sum(x*y for x, y in zip(new[row*899:(row+1)*899], observation))
+                self.assertAlmostEqual(a, b, delta=1e-7)
+
+    def test_python_summary_matches_native_abi(self):
+        source = self.root / "abi.c"
+        source.write_text('#include <stdio.h>\n#include <stddef.h>\n#include "ocean/darkchess/paragon_result.h"\nint main(void){printf("%zu %zu %zu\\n",sizeof(DCParagonResult),offsetof(DCParagonResult,minimum),offsetof(DCParagonResult,hero));}\n')
+        subprocess.run(["gcc", "-I", str(ROOT), str(source), "-o", str(self.root / "abi")], check=True)
+        values = list(map(int, subprocess.check_output([str(self.root / "abi")], text=True).split()))
+        self.assertEqual(values, [ctypes.sizeof(matches.ParagonResult), matches.ParagonResult.minimum.offset, matches.ParagonResult.hero.offset])
+
+    def test_controller_promotes_and_starts_fresh_searches_automatically(self):
+        self.state()
+        launches = []
+
+        def evaluation(weights, hidden, layers, manifest, games, seed, threads, report_path):
+            state = self.cycle.load()
+            row = {"weights_sha256": matches.digest(weights)}
+            _, report = self.confirmation(state, row, [0.95] * len(state["paragons"]))
+            matches.atomic_json(report_path, report)
+            return report
+
+        def launch(command, **kwargs):
+            values = dict(arg[2:].split("=", 1) for arg in command[2:])
+            launches.append(values)
+            if len(launches) == 3:
+                (self.cycle.directory / "STOP").touch()
+            else:
+                run = f"sweep_1000_{len(launches):04d}"
+                row = self.model(10 + len(launches))
+                folder = Path(values["base.checkpoint_dir"]) / "darkchess" / run
+                folder.mkdir(parents=True)
+                (folder / "0000000001000000.bin").write_bytes(Path(row["weights"]).read_bytes())
+                config = configparser.ConfigParser(interpolation=None)
+                config["base"] = {"run_id": run, "checkpoint_dir": values["base.checkpoint_dir"],
+                                  "env_name": "darkchess", "observation_size": "899"}
+                config["policy"] = {"hidden_size": "8", "num_layers": "1"}
+                config["train"] = {"learning_rate": "0.001"}
+                config["selfplay"] = {"eval_paragon_id": values["selfplay.eval_paragon_id"]}
+                config["metrics"] = {cycles.METRIC: "0.95"}
+                target = Path(values["base.log_dir"]) / "darkchess" / (run + ".ini")
+                with target.open("w") as stream:
+                    config.write(stream)
+
+            class Child:
+                def wait(self): return 0
+                def poll(self): return 0
+            return Child()
+
+        self.cycle.evaluate = evaluation
+        with patch.object(cycles, "ROOT", self.root), patch.object(cycles.subprocess, "Popen", launch), patch.object(cycles.signal, "signal"):
+            self.assertEqual(self.cycle.run(60), 0)
+        state = self.cycle.load()
+        self.assertEqual(state["cycle"], 2)
+        self.assertEqual(len(state["paragons"]), 6)
+        self.assertEqual(len(launches), 3)
+        self.assertEqual(len({x["selfplay.eval_paragon_id"] for x in launches}), 3)
+        self.assertEqual(len({x["base.load_model_path"] for x in launches}), 3)
+        self.assertEqual(len({x["sweep.resume_dir"] for x in launches}), 3)
+
+    def test_native_resume_rejects_changed_pool_parent_or_encoding(self):
+        source = self.root / "resume.c"
+        source.write_text('#include "src/sweep_resume.h"\n'
+            'int compatible(const char* a,const char* b){Ini old={0},current={0};'
+            'puf_ini_load_file(&old,a);puf_ini_load_file(&current,b);'
+            'SweepParam p[]={{"train","total_timesteps"},{"train","learning_rate"},'
+            '{"train","gamma"},{"train","gae_lambda"},{"train","beta0"},{"train","beta_alpha"}};'
+            'float values[6],score,cost;int result=sweep_history_read(&old,&current,p,6,'
+            '"selfplay/paragon_min_score",values,&score,&cost);'
+            'puf_ini_free(&old);puf_ini_free(&current);return result;}\n')
+        binary = self.root / "resume.so"
+        subprocess.run(["gcc", "-shared", "-fPIC", "-I", str(ROOT), str(source), "-lm", "-o", str(binary)], check=True)
+        native = ctypes.CDLL(str(binary))
+        native.compatible.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        native.compatible.restype = ctypes.c_int
+        config = configparser.ConfigParser(interpolation=None)
+        config.read([ROOT / "config/default.ini", ROOT / "config/darkchess.ini"])
+        config["selfplay"].update(eval_paragon_games="256", eval_paragon_id="1"*64)
+        config["base"]["load_model_path"] = "/tmp/hero.bin"
+        config["metrics"] = {cycles.METRIC: "0.91", "uptime": "12"}
+        old, current = self.root / "old.ini", self.root / "current.ini"
+        with old.open("w") as stream: config.write(stream)
+        current.write_bytes(old.read_bytes())
+        call = lambda: native.compatible(str(old).encode(), str(current).encode())
+        self.assertEqual(call(), 1)
+        for section, key, value in [("selfplay", "eval_paragon_id", "2"*64),
+                                    ("base", "load_model_path", "/tmp/other.bin"),
+                                    ("base", "observation_size", "901"),
+                                    ("train", "entropy_schedule", "constant")]:
+            changed = configparser.ConfigParser(interpolation=None);changed.read(old)
+            changed[section][key] = value
+            with current.open("w") as stream: changed.write(stream)
+            self.assertEqual(call(), -1, (section, key))
+
+
+if __name__ == "__main__":
+    unittest.main()

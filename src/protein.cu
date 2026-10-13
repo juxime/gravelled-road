@@ -10,7 +10,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
+#include "sweep_retention.h"
 #define PROTEIN_EPSILON 1e-6f
 #define PROTEIN_NUM_COST_RATIOS 6
 #define PROTEIN_ACQ_MAX_CAP 65536
@@ -501,6 +501,7 @@ typedef struct {
     float *succ_params, *succ_scores, *succ_costs;
     float *fail_params, *fail_scores, *fail_costs;
     int succ_n, fail_n, n_top, dim, cost_dim;
+    int succ_evict, fail_evict;
     int *top_idx;
     float min_score, max_score, log_c_min, log_c_max;
     int acq_cap;
@@ -536,6 +537,7 @@ ProteinSweep *protein_sweep_create(ProteinSweep init) {
     sw->dim = dim;
     sw->cost_dim = sw->space->cost_idx;
     sw->succ_n = sw->fail_n = sw->n_top = sw->suggestion_idx = 0;
+    sw->succ_evict = sw->fail_evict = 0;
     sw->cm_fitted = sw->clf_fitted = sw->pool_remaining = 0;
     sw->opt_t_score = sw->opt_t_cost = 0;
     sw->upper_cost_threshold = -FLT_MAX;
@@ -612,18 +614,16 @@ static float logit_transform(float value) {
     value = fmaxf(1e-9f, fminf(1.0f - 1e-9f, value));
     return fmaxf(-5.0f, logf(value / (1.0f - value)));
 }
-
 void protein_sweep_observe(ProteinSweep *sw, const float *norm_params,
         float score, float cost, int is_failure) {
-    if (sw->use_logit) {
+    if (sw->use_logit && isfinite(score)) {
         score = logit_transform(score);
     }
     int dim = sw->dim;
-    if (is_failure || !isfinite(score)) {
-        if (sw->fail_n >= sw->failure_cap) {
-            return;
-        }
-        int i = sw->fail_n++;
+    if (is_failure || !isfinite(score) || !isfinite(cost) || cost <= 0) {
+        int i;
+        if (sw->fail_n < sw->failure_cap) i = sw->fail_n++;
+        else { i = sw->fail_evict; sw->fail_evict = (i + 1) % sw->failure_cap; }
         memcpy(&sw->fail_params[i * dim], norm_params, dim * sizeof(float));
         sw->fail_scores[i] = score;
         sw->fail_costs[i] = cost;
@@ -639,38 +639,21 @@ void protein_sweep_observe(ProteinSweep *sw, const float *norm_params,
             memcpy(&sw->succ_params[i * dim], norm_params, dim * sizeof(float));
             sw->succ_scores[i] = score;
             sw->succ_costs[i] = cost;
+            sw->n_top = sweep_top_indices(sw->succ_scores, sw->succ_n, sw->top_k, sw->top_idx);
             return;
         }
     }
     if (sw->cost_dim >= 0 && norm_params[sw->cost_dim] <= -1.0f) {
         return;
     }
-    if (sw->succ_n >= sw->success_cap) {
-        return;
-    }
-    int idx = sw->succ_n++;
+    int idx = sw->succ_n < sw->success_cap ? sw->succ_n++
+        : sweep_retention_slot(sw->success_cap, sw->top_idx, sw->n_top, &sw->succ_evict);
+    assert(idx >= 0 && "history capacity must exceed top_k");
     memcpy(&sw->succ_params[idx * dim], norm_params, dim * sizeof(float));
     sw->succ_scores[idx] = score;
     sw->succ_costs[idx] = cost;
-    if (sw->n_top >= sw->top_k
-            && score <= sw->succ_scores[sw->top_idx[sw->n_top - 1]]) {
-        return;
-    }
-    if (sw->n_top < sw->top_k) {
-        sw->top_idx[sw->n_top++] = idx;
-    } else {
-        sw->top_idx[sw->n_top - 1] = idx;
-    }
-    for (int j = sw->n_top - 1; j > 0; j--) {
-        if (sw->succ_scores[sw->top_idx[j]] <= sw->succ_scores[sw->top_idx[j - 1]]) {
-            break;
-        }
-        int tmp = sw->top_idx[j];
-        sw->top_idx[j] = sw->top_idx[j - 1];
-        sw->top_idx[j - 1] = tmp;
-    }
+    sw->n_top = sweep_top_indices(sw->succ_scores, sw->succ_n, sw->top_k, sw->top_idx);
 }
-
 int protein_sweep_should_stop(const ProteinSweep *sw, float score, float cost) {
     if (sw->use_logit) {
         score = logit_transform(score);

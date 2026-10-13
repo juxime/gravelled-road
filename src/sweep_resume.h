@@ -1,0 +1,94 @@
+#pragma once
+
+// Completed INI artifacts are the durable sweep history. Only a final, finite
+// objective is eligible; an interrupted training run has no final metrics.
+#include "ini.h"
+#include <dirent.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    char section[64];
+    char key[64];
+} SweepParam;
+
+static DictItem* sweep_find(Ini* ini, const char* section, const char* key) {
+    for (int i = 0; i < ini->num_sections; i++) {
+        if (!strcmp(ini->sections[i].name, section))
+            return dict_find(&ini->sections[i], key);
+    }
+    return NULL;
+}
+
+// Reject incompatible search spaces instead of silently assigning an old
+// score to a different optimization problem.
+static int sweep_history_read(Ini* old, Ini* current, SweepParam* params,
+        int count, const char* metric, float* values, float* score, float* cost) {
+    DictItem* y = sweep_find(old, "metrics", metric);
+    DictItem* c = sweep_find(old, "metrics", "uptime");
+    if (!y || !c || y->len || c->len || !isfinite(y->value)
+            || !isfinite(c->value) || c->value <= 0) return 0;
+    DictItem* paragon_games = sweep_find(current, "selfplay", "eval_paragon_games");
+    if (paragon_games && paragon_games->value > 0) {
+        const char* fields[][2] = {
+            {"selfplay", "eval_paragon_games"}, {"selfplay", "eval_paragon_id"},
+            {"selfplay", "eval_paragon_seed"}, {"base", "load_model_path"},
+            {"base", "observation_size"}, {"train", "entropy_schedule"},
+            {"policy", "hidden_size"}, {"policy", "num_layers"},
+        };
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+            DictItem* a = sweep_find(old, fields[i][0], fields[i][1]);
+            DictItem* b = sweep_find(current, fields[i][0], fields[i][1]);
+            if (!a || !b || !a->str || !b->str || strcmp(a->str, b->str)) return -1;
+        }
+    }
+    DictItem* league_games = sweep_find(current, "selfplay", "eval_league_games");
+    if (league_games && league_games->value > 0) {
+        const char* keys[] = {"eval_league_games", "eval_league_id", "eval_league_seed"};
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            DictItem* a = sweep_find(old, "selfplay", keys[i]);
+            DictItem* b = sweep_find(current, "selfplay", keys[i]);
+            if (!a || !b || !a->str || !b->str || strcmp(a->str, b->str)) return -1;
+        }
+    }
+    const char* same[][2] = {
+        {"base", "env_name"}, {"sweep", "goal"},
+        {"sweep", "metric_distribution"}, {"sweep", "metric"},
+        {"selfplay", "eval_bot_games"}, {"selfplay", "eval_bots"},
+        {"bot_eval", "entropy_min"}, {"bot_eval", "entropy_max"},
+    };
+    for (size_t i = 0; i < sizeof(same) / sizeof(same[0]); i++) {
+        DictItem* a = sweep_find(old, same[i][0], same[i][1]);
+        DictItem* b = sweep_find(current, same[i][0], same[i][1]);
+        if (!a && !b) continue;
+        if (!a || !b) return -1;
+        if ((a->str || b->str) && (!a->str || !b->str || strcmp(a->str, b->str))) return -1;
+        if (!a->str && !b->str && a->value != b->value) return -1;
+    }
+    const char* fields[] = {"distribution", "min", "max", "scale"};
+    for (int p = 0; p < count; p++) {
+        char section[160];
+        snprintf(section, sizeof(section), "sweep.%s.%s", params[p].section, params[p].key);
+        for (size_t k = 0; k < sizeof(fields) / sizeof(fields[0]); k++) {
+            DictItem* a = sweep_find(old, section, fields[k]);
+            DictItem* b = sweep_find(current, section, fields[k]);
+            if (!a || !b) return -1;
+            if ((a->str || b->str) && (!a->str || !b->str || strcmp(a->str, b->str))) return -1;
+            if (!a->str && !b->str && a->value != b->value) return -1;
+        }
+        DictItem* item = sweep_find(old, params[p].section, params[p].key);
+        if (!item || item->len || !isfinite(item->value)) return -1;
+        values[p] = (float)item->value;
+    }
+    *score = (float)y->value;
+    *cost = (float)c->value;
+    return 1;
+}
+
+static int sweep_ini_filter(const struct dirent* entry) {
+    size_t n = strlen(entry->d_name);
+    return !strncmp(entry->d_name, "sweep_", 6) && n > 4
+        && !strcmp(entry->d_name + n - 4, ".ini");
+}

@@ -279,9 +279,9 @@ static void table_fill_scalar(Table* dst, int row, int rows, const char* key, fl
     }
 }
 
-static void load_env(const char* env, int full_dataset, Table* out) {
+static void load_env(const char* log_root, const char* env, int full_dataset, Table* out) {
     char dir[1024];
-    snprintf(dir, sizeof(dir), "logs/%s", env);
+    snprintf(dir, sizeof(dir), "%s/%s", log_root, env);
     struct dirent** ents = NULL;
     int nents = scandir(dir, &ents, NULL, alphasort);
     if (nents < 0) {
@@ -344,7 +344,14 @@ static void load_env(const char* env, int full_dataset, Table* out) {
 
     int cost_col = table_col(out, "uptime");
     // Selfplay envs: prefer policy-0 win rate over damage/margin aggregates.
-    int score_col = table_col(out, "env/policy_0_score");
+    int score_col = table_col(out, "selfplay/paragon_min_score");
+    if (score_col < 0) score_col = table_col(out, "selfplay/league_score");
+    if (score_col < 0) {
+        score_col = table_col(out, "selfplay/bot_ladder_perf");
+    }
+    if (score_col < 0) {
+        score_col = table_col(out, "env/policy_0_score");
+    }
     if (score_col < 0) {
         score_col = table_col(out, "env/score");
     }
@@ -406,9 +413,18 @@ static void write_env(FILE* fp, const char* env, Table* table) {
 
 int main(int argc, char** argv) {
     int full_dataset = 0;
+    const char* log_root = "logs";
+    const char* output = "resources/constellation/experiments.ini";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--full") == 0) {
             full_dataset = 1;
+        } else if (strcmp(argv[i], "--log-root") == 0 && i + 1 < argc) {
+            log_root = argv[++i];
+        } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+            output = argv[++i];
+        } else {
+            fprintf(stderr, "usage: %s [--full] [--log-root DIR] [--output FILE]\n", argv[0]);
+            return 2;
         }
     }
 
@@ -416,15 +432,16 @@ int main(int argc, char** argv) {
         mkdir("resources/constellation", 0777);
     }
 
-    FILE* fp = fopen("resources/constellation/experiments.ini", "w");
+    FILE* fp = fopen(output, "w");
     if (!fp) {
-        perror("resources/constellation/experiments.ini");
+        perror(output);
         return 1;
     }
     fprintf(fp, "# PufferLib constellation cache v1\n");
 
     struct dirent** ents = NULL;
-    int nents = scandir("logs", &ents, NULL, alphasort);
+    int nents = scandir(log_root, &ents, NULL, alphasort);
+    if (nents < 0) { perror(log_root); fclose(fp); return 1; }
     if (nents > 0) {
         for (int i = 0; i < nents; i++) {
             if (ents[i]->d_name[0] == '.') {
@@ -433,11 +450,11 @@ int main(int argc, char** argv) {
             }
 
             char path[1024];
-            snprintf(path, sizeof(path), "logs/%s", ents[i]->d_name);
+            snprintf(path, sizeof(path), "%s/%s", log_root, ents[i]->d_name);
             if (is_dir(path)) {
                 Table table = {0};
                 snprintf(table.name, sizeof(table.name), "%s", ents[i]->d_name);
-                load_env(ents[i]->d_name, full_dataset, &table);
+                load_env(log_root, ents[i]->d_name, full_dataset, &table);
                 write_env(fp, ents[i]->d_name, &table);
                 table_free(&table);
             }
@@ -1136,6 +1153,10 @@ Dataset load_dataset(const char* path) {
 
 int main(void) {
     Dataset data = load_dataset("resources/constellation/experiments.ini");
+    if (data.n == 0) {
+        fprintf(stderr, "No experiments found; run the cache builder first.\n");
+        return 1;
+    }
     for (int i = 0; i < data.n; i++) {
         Table* table = &data.tables[i];
         int hid = table_col(table, "policy/hidden_size");
@@ -1170,7 +1191,7 @@ int main(void) {
     }
 
     // Create options as a semicolon-separated string
-    size_t options_len = 0;
+    size_t options_len = 1;
     for (int i = 0; i < hyper_count; i++) {
         options_len += strlen(hyper_label[i]) + 1;
     }
@@ -1193,7 +1214,7 @@ int main(void) {
     strcat(z_options, options);
 
     // Env names as semi-colon-separated string
-    size_t env_options_len = 4;
+    size_t env_options_len = 5;
     for (int i = 0; i < data.n; i++) {
         env_options_len += strlen(data.tables[i].name) + 1;
     }

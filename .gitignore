@@ -197,3 +197,20 @@ resources/trailer/shots/*.mp4
 .refactor-snapshots/
 
 vendor/fast-nle/
+
+# Local Darkchess training artifacts and credentials
+leagues/
+paragons/
+.aws/
+.codex/
+.agents/
+submissions/
+reports/
+resources/constellation/experiments*.ini
+.deps/
+.venv/
+*.pyc
+.fow-token
+*.receipt.json
+core
+core.*

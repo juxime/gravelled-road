@@ -8,9 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 #include "ini.h"
+#ifndef PUFFER_HEADLESS
 #include "raylib.h"
+#endif
 #ifdef PLATFORM_WEB
 void puf_web_vsync(void);
 #else
