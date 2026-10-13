@@ -137,6 +137,7 @@ class ParagonTests(unittest.TestCase):
 
     def test_controller_promotes_and_starts_fresh_searches_automatically(self):
         self.state()
+        self.cycle.gpus = 6
         launches = []
 
         def evaluation(weights, hidden, layers, manifest, games, seed, threads, report_path):
@@ -183,6 +184,10 @@ class ParagonTests(unittest.TestCase):
         self.assertEqual(len({x["selfplay.eval_paragon_id"] for x in launches}), 3)
         self.assertEqual(len({x["base.load_model_path"] for x in launches}), 3)
         self.assertEqual(len({x["sweep.resume_dir"] for x in launches}), 3)
+        self.assertTrue(all(x["sweep.gpus"] == "6" and x["train.gpus"] == "1" for x in launches))
+        status = json.loads((self.cycle.directory / "status.json").read_text())
+        self.assertEqual(status["parallel_trials"], 6)
+        self.assertEqual(status["gpu_count"], 6)
 
     def test_native_resume_rejects_changed_pool_parent_or_encoding(self):
         source = self.root / "resume.c"
@@ -208,6 +213,12 @@ class ParagonTests(unittest.TestCase):
         with old.open("w") as stream: config.write(stream)
         current.write_bytes(old.read_bytes())
         call = lambda: native.compatible(str(old).encode(), str(current).encode())
+        self.assertEqual(call(), 1)
+        # Moving the same optimization problem to six GPUs preserves the
+        # existing single-GPU observations and their scores.
+        parallel = configparser.ConfigParser(interpolation=None); parallel.read(old)
+        parallel["sweep"]["gpus"] = "6"
+        with current.open("w") as stream: parallel.write(stream)
         self.assertEqual(call(), 1)
         for section, key, value in [("selfplay", "eval_paragon_id", "2"*64),
                                     ("base", "load_model_path", "/tmp/other.bin"),

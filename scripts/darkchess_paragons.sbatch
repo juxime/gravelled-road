@@ -16,21 +16,34 @@
 #SBATCH --error=logs/darkchess-paragons-%j.err
 set -euo pipefail
 cd -- "${SLURM_SUBMIT_DIR:?Submit from the PufferLib workspace}"
-export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-8}
+export OMP_NUM_THREADS=8
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 requeue=${DARKCHESS_REQUEUE:-1}
 max_seconds=${DARKCHESS_SWEEP_MAX_SECONDS:-18000}
+gpus=${DARKCHESS_SWEEP_GPUS:-${SLURM_GPUS_ON_NODE:-1}}
+lock_wait=${DARKCHESS_LOCK_WAIT_SECONDS:-0}
 [[ "$requeue" == 0 || "$requeue" == 1 ]] || { echo 'DARKCHESS_REQUEUE must be 0 or 1.' >&2; exit 2; }
 [[ "$max_seconds" =~ ^[1-9][0-9]*$ ]] || { echo 'DARKCHESS_SWEEP_MAX_SECONDS must be positive.' >&2; exit 2; }
+[[ "$gpus" =~ ^[1-9][0-9]*$ ]] || { echo 'DARKCHESS_SWEEP_GPUS must be positive.' >&2; exit 2; }
+[[ "$lock_wait" =~ ^(0|[1-9][0-9]*)$ ]] || { echo 'DARKCHESS_LOCK_WAIT_SECONDS must be nonnegative.' >&2; exit 2; }
+if [[ -n "${SLURM_GPUS_ON_NODE:-}" ]] && (( gpus > SLURM_GPUS_ON_NODE )); then
+    echo 'Requested sweep GPUs exceed the Slurm allocation.' >&2; exit 2
+fi
+if (( ${SLURM_CPUS_PER_TASK:-8} < 8 * gpus )); then
+    echo 'Reserve at least eight CPUs per concurrent trial.' >&2; exit 2
+fi
 state=logs/darkchess_paragons
 mkdir -p "$state" checkpoints/darkchess_paragons
-# The stable search directory belongs to one single-GPU job, across requeues.
-exec 9>"$state/sweep.lock"
-flock -n 9 || { echo 'This continuous sweep already has an owner.' >&2; exit 1; }
 test ! -f "$state/STOP" || { echo 'STOP requested; leaving sweep stopped.'; exit 0; }
-printf 'Starting job=%s step=%s restart=%s requeue=%s at=%s\n' "$SLURM_JOB_ID" "${SLURM_STEP_ID:-batch}" "${SLURM_RESTART_COUNT:-0}" "$requeue" "$(date -u +%FT%TZ)"
-/usr/bin/python3 scripts/qualify_darkchess_paragons.py
+printf 'Starting job=%s step=%s restart=%s requeue=%s gpus=%s at=%s\n' "$SLURM_JOB_ID" "${SLURM_STEP_ID:-batch}" "${SLURM_RESTART_COUNT:-0}" "$requeue" "$gpus" "$(date -u +%FT%TZ)"
+# Qualification uses separate artifacts and can run before a migration releases
+# the shared history. Only one coordinator may own the actual search directory.
+/usr/bin/python3 scripts/qualify_darkchess_paragons.py --gpus="$gpus"
+exec 9>"$state/sweep.lock"
+echo "Qualification passed; waiting up to $lock_wait seconds for the sweep lock."
+flock -w "$lock_wait" 9 || { echo 'This continuous sweep already has an owner.' >&2; exit 1; }
+test ! -f "$state/STOP" || { echo 'STOP requested; leaving sweep stopped.'; exit 0; }
 
 trainer_pid=
 watchdog_pid=
@@ -60,7 +73,7 @@ cancel() {
 trap drain USR1
 trap cancel TERM INT
 
-/usr/bin/python3 scripts/darkchess_paragons.py run --max-seconds="$max_seconds" &
+/usr/bin/python3 scripts/darkchess_paragons.py run --max-seconds="$max_seconds" --gpus="$gpus" &
 trainer_pid=$!
 [[ "$draining" == 0 ]] || kill -USR1 "$trainer_pid" 2>/dev/null || true
 

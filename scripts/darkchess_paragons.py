@@ -62,7 +62,10 @@ def freeze_copy(source, target):
 
 
 class Cycle:
-    def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate):
+    def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate, gpus=1):
+        if not isinstance(gpus, int) or gpus < 1:
+            raise ValueError("GPU count must be a positive integer")
+        self.gpus = gpus
         self.directory, self.archive, self.evaluate = Path(state).resolve(), Path(archive).resolve(), evaluator
         self.registry = self.directory / "registry.json"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -222,7 +225,7 @@ class Cycle:
             "train.entropy_schedule": "power_law", "train.ent_coef": 0, "train.anneal_ent_coef": 0,
             "train.beta0": config.getfloat("train", "beta0", fallback=0.02) if not legacy else 0.02,
             "train.beta_alpha": config.getfloat("train", "beta_alpha", fallback=0.5) if not legacy else 0.5,
-            "train.gpus": 1, "sweep.gpus": 1, "sweep.max_runs": 0,
+            "train.gpus": 1, "sweep.gpus": self.gpus, "sweep.max_runs": 0,
             "sweep.stop_score": state["threshold"], "sweep.resume_dir": directory / "darkchess",
             "sweep.resume_metric": METRIC, "sweep.max_seconds": max(1, int(remaining)),
             "sweep.stop_file": self.directory / "STOP", "selfplay.enabled": 1,
@@ -265,7 +268,8 @@ class Cycle:
             "league_id": manifest["id"], "threshold": state["threshold"], "retention": "all",
             "metric": METRIC, "cycle_directory": str(directory),
             "job_id": os.environ.get("SLURM_JOB_ID"), "step_id": os.environ.get("SLURM_STEP_ID"),
-            "entropy_schedule": state["entropy_schedule"], "gpu_count": 1,
+            "entropy_schedule": state["entropy_schedule"], "gpu_count": self.gpus,
+            "parallel_trials": self.gpus, "controller_pid": os.getpid(),
             "stop_gracefully": "touch " + str(self.directory / "STOP"), **extra})
 
     def run(self, max_seconds):
@@ -302,7 +306,7 @@ class Cycle:
                 break
             args = self.arguments(state, deadline - time.monotonic())
             self.status(state, "training")
-            print(f'paragons cycle={state["cycle"]} count={len(state["paragons"])} hero={state["hero_id"]} threshold={state["threshold"]}', flush=True)
+            print(f'paragons cycle={state["cycle"]} count={len(state["paragons"])} hero={state["hero_id"]} threshold={state["threshold"]} parallel_trials={self.gpus}', flush=True)
             child = subprocess.Popen([str(ROOT / "build/puffer_darkchess_paragons"), "sweep", *args],
                                      cwd=ROOT, start_new_session=True)
             code = child.wait()
@@ -326,10 +330,14 @@ def main():
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--threshold", type=float, default=0.9)
     parser.add_argument("--max-seconds", type=int, default=18000)
+    parser.add_argument("--gpus", type=int, default=1,
+                        help="Concurrent one-GPU Protein trials sharing this cycle's search history")
     args = parser.parse_args()
     if args.max_seconds < 1:
         parser.error("--max-seconds must be positive")
-    cycle = Cycle(args.state, args.archive)
+    if args.gpus < 1:
+        parser.error("--gpus must be positive")
+    cycle = Cycle(args.state, args.archive, gpus=args.gpus)
     if args.mode == "verify":
         state = cycle.load()
         print(json.dumps({"cycle": state["cycle"], "paragons": len(state["paragons"]), "hero_id": state["hero_id"]}))

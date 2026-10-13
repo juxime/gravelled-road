@@ -1,4 +1,5 @@
 """Exercise Slurm continuation control without submitting jobs."""
+import fcntl
 import os
 from pathlib import Path
 import signal
@@ -32,6 +33,7 @@ class SweepJobTests(unittest.TestCase):
     def start(self, content, extra_env=None):
         self.script("build/" + self.trainer_name, 'if [[ "$1" == train ]]; then exit 0; fi\nprintf "%s\\n" "$*" > arguments\n' + content)
         env = dict(os.environ, SLURM_SUBMIT_DIR=str(self.root), SLURM_JOB_ID="12345",
+                   SLURM_GPUS_ON_NODE="1", SLURM_CPUS_PER_TASK="8",
                    PATH=str(self.root / "bin") + os.pathsep + os.environ["PATH"])
         if extra_env: env.update(extra_env)
         process = subprocess.Popen(["bash", str(ROOT / "scripts" / self.script_name)],
@@ -137,13 +139,57 @@ class ParagonSweepJobTests(SelfplaySweepJobTests):
 
     def setUp(self):
         super().setUp()
-        (self.root / "scripts/qualify_darkchess_paragons.py").write_text("pass\n")
+        (self.root / "scripts/qualify_darkchess_paragons.py").write_text(
+            "import pathlib,sys\npathlib.Path('qualification_args').write_text(' '.join(sys.argv[1:]))\n")
         (self.root / "scripts/darkchess_paragons.py").write_text(
             "import os,sys\n"
-            "duration=sys.argv[2].split('=',1)[1]\n"
+            "options=dict(arg[2:].split('=',1) for arg in sys.argv[2:])\n"
             "os.execv('./build/puffer_darkchess_paragons', ['puffer_darkchess_paragons', 'sweep', "
             "'--sweep.max_runs=0', '--sweep.resume_dir=logs/darkchess_paragons/darkchess', "
-            "'--sweep.max_seconds='+duration])\n")
+            "'--sweep.max_seconds='+options['max-seconds'], '--sweep.gpus='+options['gpus'], '--train.gpus=1'])\n")
+
+    def test_six_gpu_allocation_uses_six_independent_trials(self):
+        p = self.start('printf "%s" "$OMP_NUM_THREADS" > omp_threads\nexit 0',
+                       {"SLURM_GPUS_ON_NODE": "6", "SLURM_CPUS_PER_TASK": "48"})
+        out, err = p.communicate(timeout=3)
+        self.assertEqual(p.returncode, 0, (out, err))
+        self.assertIn("--sweep.gpus=6", (self.root / "arguments").read_text())
+        self.assertIn("--train.gpus=1", (self.root / "arguments").read_text())
+        self.assertEqual((self.root / "qualification_args").read_text(), "--gpus=6")
+        self.assertEqual((self.root / "omp_threads").read_text(), "8")
+
+    def test_parallel_trials_require_enough_allocated_resources(self):
+        for env in ({"SLURM_GPUS_ON_NODE": "6", "SLURM_CPUS_PER_TASK": "8"},
+                    {"SLURM_GPUS_ON_NODE": "1", "SLURM_CPUS_PER_TASK": "48", "DARKCHESS_SWEEP_GPUS": "6"},
+                    {"DARKCHESS_SWEEP_GPUS": "0"}):
+            with self.subTest(env=env):
+                p = self.start("exit 0", env)
+                p.communicate(timeout=3)
+                self.assertEqual(p.returncode, 2)
+                self.assertFalse((self.root / "qualification_args").exists())
+                self.assertFalse((self.root / "arguments").exists())
+
+    def test_migration_qualifies_then_waits_for_existing_sweep(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                for name in ("qualification_args", "arguments", "requeues"):
+                    (self.root / name).unlink(missing_ok=True)
+                with (self.root / "logs" / self.state_name / "sweep.lock").open("w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    p = self.start("exit 0", {"DARKCHESS_LOCK_WAIT_SECONDS": "3"})
+                    deadline = time.monotonic() + 3
+                    while not (self.root / "qualification_args").exists():
+                        if time.monotonic() > deadline: self.fail("Qualification did not finish")
+                        time.sleep(0.01)
+                    self.assertIsNone(p.poll())
+                    self.assertFalse((self.root / "arguments").exists())
+                    if stop:
+                        (self.root / "logs" / self.state_name / "STOP").touch()
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                out, err = p.communicate(timeout=3)
+                self.assertEqual(p.returncode, 0, (out, err))
+                self.assertEqual((self.root / "arguments").exists(), not stop)
+                self.assertEqual((self.root / "requeues").exists(), not stop)
 
 
 if __name__ == "__main__":
