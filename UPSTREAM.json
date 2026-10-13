@@ -16,7 +16,7 @@
       "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/pufferl.cu",
       "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
       "upstream_sha256": "046688e753bf5b3c5485c0e061abeb8a19606db4556b83e243466fc3274d058f",
-      "local_sha256": "6965daccee49fd32fd9049941b0ab2a790091cebaa11498ed7f2b7f08511cbdc",
+      "local_sha256": "db1b272d32d3c4b6035b858cb79abc599459c3d99c0b9bb148aa3ffe27c27ec7",
       "initial_source_snapshot_sha256": "3901ddcb49e29509c88f6963a0c1518695dff18cff5c49563f68cf3fe988f6ab"
     },
     {

@@ -1,9 +1,13 @@
-// CPU evaluation of exported policies against an immutable neural opponent pool.
+// Evaluation of exported policies against an immutable neural opponent pool.
 // Both recurrent states advance on every ply, including the non-moving side.
 #define _POSIX_C_SOURCE 200809L
 #include "../ocean/darkchess/darkchess.h"
 #include "../ocean/darkchess/league_result.h"
+#ifndef DC_GPU_EVAL
 #include "../src/puffercpu.c"
+#else
+#include <cuda_runtime.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <omp.h>
@@ -25,6 +29,7 @@ static int number(const char* s, int lo, int hi) {
     return (int)value;
 }
 
+#ifndef DC_GPU_EVAL
 static PufferNet* policy_load(const char* path, int hidden, int layers, Weights** weights) {
     assert(hidden >= 8 && hidden <= 2048 && hidden % 8 == 0 && layers >= 1 && layers <= 16);
     struct stat st;
@@ -46,12 +51,9 @@ static PufferNet* policy_load(const char* path, int hidden, int layers, Weights*
     int sizes[] = {DC_ACTIONS};
     return make_puffernet(*weights, 1, input_size, hidden, layers, sizes, 1);
 }
+#endif
 
-static int policy_action(PufferNet* net, const float* observation,
-        const unsigned char* mask, uint64_t* rng) {
-    linear(net->encoder, (float*)observation);
-    mingru(net->mingru, net->encoder->output);
-    linear(net->decoder, net->mingru->output);
+static int sample_action(const float* logits, const unsigned char* mask, uint64_t* rng) {
     int ids[DC_MAX_MOVES], count = 0;
     for (int a = 0; a < DC_ACTIONS; a++) if (mask[a]) {
         assert(count < DC_MAX_MOVES);
@@ -61,7 +63,7 @@ static int policy_action(PufferNet* net, const float* observation,
     if (count == 1) return ids[0];
     double prob[DC_MAX_MOVES], largest = -INFINITY, sum = 0;
     for (int i = 0; i < count; i++) {
-        prob[i] = net->decoder->output[ids[i]];
+        prob[i] = logits[ids[i]];
         assert(isfinite(prob[i]));
         if (prob[i] > largest) largest = prob[i];
     }
@@ -69,6 +71,17 @@ static int policy_action(PufferNet* net, const float* observation,
     double target = (double)(dc_random(rng) >> 11) * 0x1.0p-53 * sum;
     for (int i = 0; i < count; i++) { target -= prob[i]; if (target < 0) return ids[i]; }
     return ids[count - 1];
+}
+
+#ifdef DC_GPU_EVAL
+#include "darkchess_gpu_match.cuh"
+#else
+static int policy_action(PufferNet* net, const float* observation,
+        const unsigned char* mask, uint64_t* rng) {
+    linear(net->encoder, (float*)observation);
+    mingru(net->mingru, net->encoder->output);
+    linear(net->decoder, net->mingru->output);
+    return sample_action(net->decoder->output, mask, rng);
 }
 
 static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int layers,
@@ -124,6 +137,7 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
     for (int i = 0; i < 2; i++) { free_puffernet(nets[i]); free(weights[i]); }
     return result;
 }
+#endif
 
 int main(int argc, char** argv) {
     if (argc != 9 && argc != 10) {
@@ -159,8 +173,14 @@ int main(int argc, char** argv) {
     assert(count > 0);
     DCLeagueResult result = {.magic = DC_LEAGUE_MAGIC, .opponents = count, .games_per_opponent = games};
     snprintf(result.league_id, sizeof(result.league_id), "%s", id);
+#ifdef DC_GPU_EVAL
+    const char* offset = getenv("DARKCHESS_EVAL_GPU_OFFSET");
+    int gpu = offset ? number(offset, 0, 1024) : 0;
+    dc_cuda_check(cudaSetDevice(gpu));
+#else
     int nthreads = threads < count ? threads : count;
     #pragma omp parallel for num_threads(nthreads)
+#endif
     for (int i = 0; i < count; i++) result.results[i] = matchup(argv[1], hidden, layers,
         opponents[i], games, seed + i * 101, coefficient, max_plies);
     for (int i = 0; i < count; i++) {
@@ -178,7 +198,11 @@ int main(int argc, char** argv) {
             (r.wins + 0.5 * r.draws) / games, r.white_wins, r.white_draws, r.white_losses,
             r.black_wins, r.black_draws, r.black_losses, r.invalids, r.plies / games);
     }
+#ifdef DC_GPU_EVAL
+    fprintf(out, "],\"backend\":\"cuda_fp32\",\"gpu_offset\":%d}\n", gpu);
+#else
     fputs("]}\n", out);
+#endif
     assert(fclose(out) == 0);
     if (argc == 10) {
         int fd = number(argv[9], 3, INT_MAX);

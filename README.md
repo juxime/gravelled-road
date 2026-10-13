@@ -13,7 +13,9 @@ The game score is `(wins + 0.5 * draws) / games`. A high average cannot compensa
 
 The registry is [logs/darkchess_paragons/registry.json](logs/darkchess_paragons/registry.json). Its writes are atomic, archived weights are hashed and read-only, and every cycle has a separate opponent identity, logs, and tuning history. Resume checks reject results from another pool, parent hero, observation format, entropy schedule, fixed discount, or search space. Promotion is local; arena uploads remain explicit.
 
-Protein runs independent trials on separate GPUs under one coordinator. With six GPUs, `sweep.gpus=6` and `train.gpus=1` keep six trials in progress, replacing each as soon as it finishes and feeding every result to the shared tuner. Each trial trains on its GPU, then evaluates every paragon on CPU. GPU count can change without discarding completed observations; the archive and promotion threshold stay the same.
+Protein runs independent trials on separate GPUs under one coordinator. With six GPUs, `sweep.gpus=6` and `train.gpus=1` keep six trials in progress, replacing each as soon as it finishes and feeding every result to the shared tuner. Each trial trains and then evaluates every paragon on its assigned GPU. The CUDA match runner batches up to 256 games, loads every archived policy in its original shape, and uses FP32 inference. CPU code handles the game rules and legal-action sampling. GPU count can change without discarding completed observations; the archive and promotion threshold stay the same.
+
+Both routine matches and promotion confirmations use GPU inference. The CPU evaluator remains a validation reference, and the arena submission still uses its portable CPU runtime. A full 1,280-game comparison took **30.17 seconds on CPU and 1.75 seconds on GPU (17.2× faster)** with identical win/draw/loss counts against all five paragons. See [evaluation benchmark](reports/darkchess_gpu_evaluation.json). Moving inference preserves the opponent identities, seeds, game counts and completed Protein observations.
 
 **Entropy schedule and network inputs**
 
@@ -33,7 +35,7 @@ The current profile is `gamma1_h512_a8192_m32768`. Each GPU runs **8,192 agents*
 
 Every training shape has separate Protein observations. Earlier tuned-discount runs remain under `cycle_NNNN`, and the small-model fixed-discount runs remain under `cycle_NNNN_gamma1`. Current runs use `cycle_NNNN_gamma1_h512_a8192_m32768`. The hero, paragon archive, evaluation opponents, seeds, and 90% promotion rule remain the same. Native resume guards reject changes to architecture, batch sizes, rollout horizon, checkpoint cadence, or fixed discount.
 
-The [competition budget](https://www.mit.edu/~6.7980/fow/) publishes two physical CPU cores/four threads shared by the bots, 4 GiB per bot, 15 seconds for initialization, and a 180-second clock plus 2 seconds per move. On the test CPU, the portable width-512 policy averaged **3.50 ms per observation** with **24.0 MB of FP32 weights**. Width 1,024 also fit these limits, but its CPU opponent evaluation was about three times slower. These are local timing measurements, not an arena-host benchmark.
+The [competition budget](https://www.mit.edu/~6.7980/fow/) publishes two physical CPU cores/four threads shared by the bots, 4 GiB per bot, 15 seconds for initialization, and a 180-second clock plus 2 seconds per move. On the test CPU, the portable width-512 policy averaged **3.50 ms per observation** with **24.0 MB of FP32 weights**. Width 1,024 also fit these limits; width 512 delivered higher measured training throughput. These are local timing measurements, not an arena-host benchmark.
 
 On one H200 with eight CPU cores and a fixed 4.19-million-step benchmark, the original width-64/1,024-agent/4,096-minibatch setup delivered **133k training agent steps/s**. Width 512 with 8,192 agents and a 32,768 minibatch delivered **454k steps/s**, using about **26.2 GiB peak VRAM**. Doubling that minibatch gave only a small additional throughput gain, so the selected setup keeps more optimizer updates. Reports: [CPU inference](reports/darkchess_sizing_cpu.json) and [training, power, and memory](reports/darkchess_sizing_training.json). Match strength is still determined by the paragon evaluations.
 
@@ -76,8 +78,8 @@ bash scripts/build_darkchess.sh cpu
 
 # NCCL_HOME contains include/nccl.h and lib/libnccl.so.2.
 NCCL_HOME=/path/to/nccl \
-  DARKCHESS_TRAINER_OUT=build/puffer_darkchess_paragons_wide \
-  DARKCHESS_CUDA_TEST_OUT=build/test_darkchess_paragons_wide_cuda \
+  DARKCHESS_TRAINER_OUT=build/puffer_darkchess_paragons_gpu_eval \
+  DARKCHESS_CUDA_TEST_OUT=build/test_darkchess_paragons_gpu_eval_cuda \
   bash scripts/build_darkchess.sh cuda
 
 python3 scripts/darkchess_paragons.py verify
@@ -104,6 +106,11 @@ The focused suite covers game rules and fog visibility, recurrent protocol behav
 # Inside an allocated GPU job:
 python3 scripts/qualify_darkchess_paragons.py --gpus=6
 
+# CPU/GPU inference and match parity, inside a one-GPU allocation:
+PUFFER_CUDA_TESTS=1 python3 -m unittest tests.test_darkchess_gpu_eval -v
+# Compare a completed trial against every paragon on both backends:
+python3 scripts/benchmark_darkchess_gpu_eval.py PATH_TO_COMPLETED_TRIAL.ini
+
 # On one otherwise idle allocated GPU, repeat the sizing comparison:
 python3 scripts/benchmark_darkchess_training.py --hero=p0004
 
@@ -115,7 +122,7 @@ python3 scripts/constellation_darkchess.py --watch 30
 
 [Open paragon Constellation](reports/darkchess_paragons_constellation.html). This is PufferLib's built-in viewer, exported into an offline HTML file with the current cycle's data. The perf/score axes show the **minimum score across all paragons**. Different opponent pools are kept in separate cycles. Standard PPO hyperparameters are selectable; the custom beta parameters are also present in the exported INI data. Browser assets and their provenance are cached under `.deps/constellation-web`; native rendering additionally needs Raylib and a display.
 
-GPU qualification checks finite-difference entropy gradients and changes to beta during CUDA graph replay on every requested device. It then launches one short trial per GPU at the **full production width and batch sizes**, verifying distinct GPU assignments, gamma fixed at 1, exact expanded warm-start checkpoint hashes, each trial's logged power-law coefficient, evaluation against every paragon, and draining all active trials after the first target result. CPU tests check the widening operation across recurrent sequences and terminal resets, including policy logits and values. Earlier game qualification also passed 18,000 differential plies and 200 games against MIT's downloaded official referee.
+GPU qualification checks finite-difference entropy gradients and changes to beta during CUDA graph replay on every requested device. It then launches one short trial per GPU at the **full production width and batch sizes**, verifying distinct GPU assignments, gamma fixed at 1, exact expanded warm-start checkpoint hashes, each trial's logged power-law coefficient, CUDA evaluation against every paragon on the same assigned device, and draining all active trials after the first target result. CPU/GPU parity tests cover recurrent logits and values across resets, mixed widths and depths, both observation formats, more than eight opponents, partial batches, balanced colors, real archived policies, and corrupt checkpoint rejection. CPU tests check the widening operation across recurrent sequences and terminal resets. Earlier game qualification also passed 18,000 differential plies and 200 games against MIT's downloaded official referee.
 
 **Arena submission**
 

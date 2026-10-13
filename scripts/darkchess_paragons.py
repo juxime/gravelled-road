@@ -15,7 +15,7 @@ import subprocess
 import time
 
 from convert_darkchess_policy import convert
-from evaluate_darkchess_paragons import atomic_json, digest, evaluate, make_manifest, validate_manifest
+from evaluate_darkchess_paragons import atomic_json, digest, evaluate_gpu, make_manifest, validate_manifest
 from widen_darkchess_policy import widen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +28,8 @@ MINIBATCH_SIZE = 32768
 HORIZON = 64
 CHECKPOINT_INTERVAL = max(1, 6553600 // (TOTAL_AGENTS * HORIZON))
 SEARCH_PROFILE = "gamma1_h512_a8192_m32768"
-TRAINER_NAME = "puffer_darkchess_paragons_wide"
+TRAINER_NAME = "puffer_darkchess_paragons_gpu_eval"
+CUDA_TEST_NAME = "test_darkchess_paragons_gpu_eval_cuda"
 
 
 def cycle_name(state):
@@ -76,7 +77,7 @@ def freeze_copy(source, target):
 
 
 class Cycle:
-    def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate, gpus=1):
+    def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate_gpu, gpus=1):
         if not isinstance(gpus, int) or gpus < 1:
             raise ValueError("GPU count must be a positive integer")
         self.gpus = gpus
@@ -258,7 +259,7 @@ class Cycle:
             "selfplay.eval_paragon_seed": (state["seed"] + state["cycle"] * 1009) % (2**31 - 808),
             "selfplay.eval_paragon_threads": state["threads"], "selfplay.eval_paragon_manifest": path,
             "selfplay.eval_paragon_id": manifest["id"],
-            "selfplay.eval_paragon_binary": ROOT / "scripts/evaluate_darkchess_paragons.py",
+            "selfplay.eval_paragon_binary": ROOT / "scripts/evaluate_darkchess_paragons_gpu.py",
         }
         return [f"--{key}={value}" for key, value in values.items()]
 
@@ -294,6 +295,7 @@ class Cycle:
             "entropy_schedule": state["entropy_schedule"], "gpu_count": self.gpus,
             "parallel_trials": self.gpus, "controller_pid": os.getpid(),
             "search_profile": SEARCH_PROFILE,
+            "evaluation_backend": "cuda_fp32",
             "fixed_parameters": {"gamma": 1, "hidden_size": max(POLICY_HIDDEN, hero["hidden"]),
                 "num_layers": hero["layers"], "total_agents": TOTAL_AGENTS,
                 "minibatch_size": MINIBATCH_SIZE, "horizon": HORIZON,

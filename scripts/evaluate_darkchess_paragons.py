@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Evaluate every archived paragon in bounded CPU batches; return the worst score."""
+"""Evaluate every archived paragon in bounded batches; return the worst score."""
 import configparser
 import ctypes
 import hashlib
@@ -13,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build/evaluate_darkchess_league"
+GPU_BINARY = ROOT / "build/evaluate_darkchess_gpu"
 MAGIC = 0x44435031
 
 
@@ -85,9 +86,12 @@ def validate_manifest(manifest, verify_weights=True):
     return manifest
 
 
-def evaluate(weights, hidden, layers, manifest_path, games, seed, threads, report_path):
+def evaluate(weights, hidden, layers, manifest_path, games, seed, threads, report_path,
+             *, backend="cpu", gpu_offset=0):
     if games < 2 or games > 1_000_000 or games % 2 or not 0 <= seed < 2**31 - 808 or not 1 <= threads <= 8:
         raise ValueError("Invalid game count, seed, or CPU thread count")
+    if backend not in ("cpu", "cuda") or not isinstance(gpu_offset, int) or gpu_offset < 0:
+        raise ValueError("Invalid evaluation backend or GPU offset")
     manifest = validate_manifest(json.loads(Path(manifest_path).read_text()))
     opponents = manifest["opponents"]
     results = []
@@ -108,9 +112,13 @@ def evaluate(weights, hidden, layers, manifest_path, games, seed, threads, repor
             with ini.open("w") as stream:
                 config.write(stream)
             group_seed = (seed + start * 101) % (2**31 - 808)
-            subprocess.run([str(BINARY), str(Path(weights).resolve()), str(hidden), str(layers),
-                            str(ini), str(games), str(group_seed), str(threads), str(output)], check=True)
+            binary = GPU_BINARY if backend == "cuda" else BINARY
+            subprocess.run([str(binary), str(Path(weights).resolve()), str(hidden), str(layers),
+                            str(ini), str(games), str(group_seed), str(threads), str(output)], check=True,
+                           env=dict(os.environ, DARKCHESS_EVAL_GPU_OFFSET=str(gpu_offset)))
             batch = json.loads(output.read_text())
+            if backend == "cuda" and (batch.get("backend") != "cuda_fp32" or batch.get("gpu_offset") != gpu_offset):
+                raise ValueError("Evaluation did not use the assigned CUDA device")
             if batch["league_id"] != group_id or batch["games_per_opponent"] != games or len(batch["opponents"]) != len(group):
                 raise ValueError("Incomplete or mismatched paragon evaluation")
             for opponent, result in zip(group, batch["opponents"]):
@@ -126,7 +134,9 @@ def evaluate(weights, hidden, layers, manifest_path, games, seed, threads, repor
                                     weights_sha256=opponent["weights_sha256"],
                                     is_hero=opponent["paragon_id"] == manifest["hero_id"]))
     scores = [r["score"] for r in results]
-    report = {"format": 1, "league_id": manifest["id"], "candidate_sha256": digest(weights),
+    report = {"format": 1, "backend": "cuda_fp32" if backend == "cuda" else "cpu_fp32",
+              "gpu_offset": gpu_offset if backend == "cuda" else None,
+              "league_id": manifest["id"], "candidate_sha256": digest(weights),
               "candidate_weights": str(Path(weights).resolve()), "hidden": hidden, "layers": layers,
               "games_per_opponent": games, "total_games": games * len(results), "seed": seed,
               "coefficient": manifest["coefficient"], "minimum_score": min(scores),
@@ -135,6 +145,11 @@ def evaluate(weights, hidden, layers, manifest_path, games, seed, threads, repor
               "opponents": results}
     atomic_json(report_path, report)
     return report
+
+
+def evaluate_gpu(*args):
+    return evaluate(*args, backend="cuda",
+                    gpu_offset=int(os.environ.get("DARKCHESS_EVAL_GPU_OFFSET", "0")))
 
 
 def write_summary(result, fd):
@@ -148,11 +163,12 @@ def write_summary(result, fd):
     os.close(fd)
 
 
-def main():
+def main(backend="cpu"):
     if len(sys.argv) not in (9, 10):
         raise SystemExit("Usage: paragon_eval WEIGHTS HIDDEN LAYERS MANIFEST.json GAMES SEED THREADS REPORT.json [RESULT_FD]")
     result = evaluate(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4],
-                      int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), sys.argv[8])
+                      int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), sys.argv[8],
+                      backend=backend, gpu_offset=int(os.environ.get("DARKCHESS_EVAL_GPU_OFFSET", "0")))
     if len(sys.argv) == 10:
         fd = int(sys.argv[9])
         if fd < 3:

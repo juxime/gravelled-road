@@ -2558,7 +2558,22 @@ static Result darkchess_external_eval(Ini* ini, const char* weights, const char*
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_addclose(&actions, pipefd[0]);
     pid_t pid;
-    int error = posix_spawnp(&pid, binary, &actions, NULL, args, environ);
+    // The subprocess inherits all Slurm-visible GPUs. Explicitly route neural
+    // evaluation back to this trial's GPU, rather than sending every trial to 0.
+    char gpu_env[64];
+    snprintf(gpu_env, sizeof(gpu_env), "DARKCHESS_EVAL_GPU_OFFSET=%d",
+        (int)puf_ini_get(ini, "base", "gpu_offset"));
+    int env_count = 0;
+    while (environ[env_count]) env_count++;
+    char** eval_env = (char**)calloc(env_count + 2, sizeof(char*));
+    assert(eval_env);
+    int env_index = 0;
+    for (int i = 0; i < env_count; i++)
+        if (strncmp(environ[i], "DARKCHESS_EVAL_GPU_OFFSET=", sizeof("DARKCHESS_EVAL_GPU_OFFSET=") - 1))
+            eval_env[env_index++] = environ[i];
+    eval_env[env_index] = gpu_env;
+    int error = posix_spawnp(&pid, binary, &actions, NULL, args, eval_env);
+    free(eval_env);
     posix_spawn_file_actions_destroy(&actions);
     if (error) { fprintf(stderr, "Cannot start league evaluation: %s\n", strerror(error)); exit(1); }
     close(pipefd[1]);

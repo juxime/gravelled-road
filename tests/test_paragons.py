@@ -92,6 +92,8 @@ class ParagonTests(unittest.TestCase):
         self.assertIn("--sweep.stop_score=0.9", args)
         self.assertIn("--train.gamma=1", args)
         self.assertIn("--sweep.train.gamma.enabled=0", args)
+        self.assertIn(f"--selfplay.eval_paragon_binary={cycles.ROOT / 'scripts/evaluate_darkchess_paragons_gpu.py'}", args)
+        self.assertIs(self.cycle.evaluate, matches.evaluate_gpu)
 
     def test_fixed_discount_keeps_legacy_search_results_separate(self):
         state = self.state()
@@ -224,6 +226,7 @@ class ParagonTests(unittest.TestCase):
         self.assertEqual(status["fixed_parameters"]["gamma"], 1)
         self.assertEqual(status["fixed_parameters"]["total_agents"], 8192)
         self.assertEqual(status["fixed_parameters"]["minibatch_size"], 32768)
+        self.assertEqual(status["evaluation_backend"], "cuda_fp32")
 
     def test_native_resume_rejects_changed_pool_parent_or_encoding(self):
         source = self.root / "resume.c"
@@ -254,6 +257,11 @@ class ParagonTests(unittest.TestCase):
         # existing single-GPU observations and their scores.
         parallel = configparser.ConfigParser(interpolation=None); parallel.read(old)
         parallel["sweep"]["gpus"] = "6"
+        with current.open("w") as stream: parallel.write(stream)
+        self.assertEqual(call(), 1)
+        # CPU and CUDA implement the same FP32 matches; moving inference does
+        # not discard completed observations or reset the Protein search.
+        parallel["selfplay"]["eval_paragon_binary"] = "scripts/evaluate_darkchess_paragons_gpu.py"
         with current.open("w") as stream: parallel.write(stream)
         self.assertEqual(call(), 1)
         for section, key, value in [("selfplay", "eval_paragon_id", "2"*64),
