@@ -23,19 +23,31 @@ STATE = ROOT / "logs/darkchess_paragons"
 ARCHIVE = ROOT / "paragons/darkchess"
 METRIC = "selfplay/paragon_min_score"
 POLICY_HIDDEN = 512
+POLICY_LAYERS = 4
+INITIALIZATION = "random"
+INITIALIZATION_SEED = 73
 TOTAL_AGENTS = 8192
 MINIBATCH_SIZE = 32768
 HORIZON = 64
 CHECKPOINT_INTERVAL = max(1, 6553600 // (TOTAL_AGENTS * HORIZON))
-SEARCH_PROFILE = "gamma1_h512_a8192_m32768"
+BASE_SEARCH_PROFILE = "gamma1_h512_a8192_m32768"
 TRAINER_NAME = "puffer_darkchess_paragons_gpu_eval"
 CUDA_TEST_NAME = "test_darkchess_paragons_gpu_eval_cuda"
 
 
-def cycle_name(state):
+def search_profile(initialization=INITIALIZATION):
+    if initialization not in ("random", "hero"):
+        raise ValueError("Initialization must be random or hero")
+    return BASE_SEARCH_PROFILE + ("_random" if initialization == "random" else "")
+
+
+SEARCH_PROFILE = search_profile()
+
+
+def cycle_name(state, initialization=INITIALIZATION):
     # Keep different training shapes in separate searches. All historical
     # results and immutable opponent archives remain available.
-    return f'cycle_{state["cycle"]:04d}_{SEARCH_PROFILE}'
+    return f'cycle_{state["cycle"]:04d}_{search_profile(initialization)}'
 
 
 def now():
@@ -77,10 +89,13 @@ def freeze_copy(source, target):
 
 
 class Cycle:
-    def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate_gpu, gpus=1):
+    def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate_gpu, gpus=1,
+                 initialization=INITIALIZATION):
         if not isinstance(gpus, int) or gpus < 1:
             raise ValueError("GPU count must be a positive integer")
         self.gpus = gpus
+        search_profile(initialization)
+        self.initialization = initialization
         self.directory, self.archive, self.evaluate = Path(state).resolve(), Path(archive).resolve(), evaluator
         self.registry = self.directory / "registry.json"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -107,7 +122,7 @@ class Cycle:
         return row
 
     def manifest(self, state):
-        directory = self.directory / "cycles" / cycle_name(state)
+        directory = self.directory / "cycles" / cycle_name(state, self.initialization)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "darkchess").mkdir(exist_ok=True)
         manifest = make_manifest(state["paragons"], state["hero_id"])
@@ -223,23 +238,26 @@ class Cycle:
     def arguments(self, state, remaining):
         directory, path, manifest = self.manifest(state)
         hero = next(p for p in state["paragons"] if p["paragon_id"] == state["hero_id"])
-        initial = Path(hero["weights"]).with_name("training_format2.bin")
-        conversion = convert(hero["weights"], initial, hero["hidden"], hero["layers"])
-        atomic_json(initial.with_suffix(".json"), conversion)
-        hidden = max(POLICY_HIDDEN, hero["hidden"])
-        if hidden > hero["hidden"]:
-            expanded = initial.with_name(f"training_format2_h{hidden}.bin")
-            widen(initial, expanded, hero["hidden"], hero["layers"], hidden)
-            initial = expanded
         config = configparser.ConfigParser(interpolation=None)
-        config.read(hero["config"])
-        legacy = hero["observation_size"] == 901
+        initial, hidden, layers, legacy = "None", POLICY_HIDDEN, POLICY_LAYERS, False
+        if self.initialization == "hero":
+            initial = Path(hero["weights"]).with_name("training_format2.bin")
+            conversion = convert(hero["weights"], initial, hero["hidden"], hero["layers"])
+            atomic_json(initial.with_suffix(".json"), conversion)
+            hidden, layers = max(POLICY_HIDDEN, hero["hidden"]), hero["layers"]
+            if hidden > hero["hidden"]:
+                expanded = initial.with_name(f"training_format2_h{hidden}.bin")
+                widen(initial, expanded, hero["hidden"], hero["layers"], hidden)
+                initial = expanded
+            config.read(hero["config"])
+            legacy = hero["observation_size"] == 901
         lr = config.getfloat("train", "learning_rate", fallback=0.003) / (10 if legacy else 1)
         values = {
             "base.observation_size": 899, "base.load_model_path": initial,
+            "base.seed": INITIALIZATION_SEED,
             "base.log_dir": directory, "base.checkpoint_dir": ROOT / "checkpoints/darkchess_paragons" / directory.name,
             "base.checkpoint_interval": CHECKPOINT_INTERVAL,
-            "policy.hidden_size": hidden, "policy.num_layers": hero["layers"],
+            "policy.hidden_size": hidden, "policy.num_layers": layers,
             "vec.total_agents": TOTAL_AGENTS, "train.minibatch_size": MINIBATCH_SIZE,
             "train.horizon": HORIZON,
             "sweep.policy.hidden_size.enabled": 0, "sweep.policy.num_layers.enabled": 0,
@@ -294,10 +312,12 @@ class Cycle:
             "job_id": os.environ.get("SLURM_JOB_ID"), "step_id": os.environ.get("SLURM_STEP_ID"),
             "entropy_schedule": state["entropy_schedule"], "gpu_count": self.gpus,
             "parallel_trials": self.gpus, "controller_pid": os.getpid(),
-            "search_profile": SEARCH_PROFILE,
+            "search_profile": search_profile(self.initialization),
+            "initialization": self.initialization, "initialization_seed": INITIALIZATION_SEED,
             "evaluation_backend": "cuda_fp32",
-            "fixed_parameters": {"gamma": 1, "hidden_size": max(POLICY_HIDDEN, hero["hidden"]),
-                "num_layers": hero["layers"], "total_agents": TOTAL_AGENTS,
+            "fixed_parameters": {"gamma": 1,
+                "hidden_size": POLICY_HIDDEN if self.initialization == "random" else max(POLICY_HIDDEN, hero["hidden"]),
+                "num_layers": POLICY_LAYERS if self.initialization == "random" else hero["layers"], "total_agents": TOTAL_AGENTS,
                 "minibatch_size": MINIBATCH_SIZE, "horizon": HORIZON,
                 "checkpoint_interval": CHECKPOINT_INTERVAL},
             "stop_gracefully": "touch " + str(self.directory / "STOP"), **extra})
@@ -362,12 +382,14 @@ def main():
     parser.add_argument("--max-seconds", type=int, default=18000)
     parser.add_argument("--gpus", type=int, default=1,
                         help="Concurrent one-GPU Protein trials sharing this cycle's search history")
+    parser.add_argument("--initialization", choices=["random", "hero"], default=INITIALIZATION,
+                        help="Random weights (default) or the converted/widened archived hero; histories are separate")
     args = parser.parse_args()
     if args.max_seconds < 1:
         parser.error("--max-seconds must be positive")
     if args.gpus < 1:
         parser.error("--gpus must be positive")
-    cycle = Cycle(args.state, args.archive, gpus=args.gpus)
+    cycle = Cycle(args.state, args.archive, gpus=args.gpus, initialization=args.initialization)
     if args.mode == "verify":
         state = cycle.load()
         print(json.dumps({"cycle": state["cycle"], "paragons": len(state["paragons"]), "hero_id": state["hero_id"]}))

@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import darkchess_paragons as cycles
 import evaluate_darkchess_paragons as matches
 from convert_darkchess_policy import convert, fp32
+from qualify_darkchess_paragons import validate_initialization
 
 
 class ParagonTests(unittest.TestCase):
@@ -27,7 +28,7 @@ class ParagonTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.cycle = cycles.Cycle(self.root / "state", self.root / "archive")
+        self.cycle = cycles.Cycle(self.root / "state", self.root / "archive", initialization="hero")
 
     def model(self, index, observations=899):
         folder = self.root / f"model{index}"
@@ -105,6 +106,54 @@ class ParagonTests(unittest.TestCase):
         self.assertIn(f"--sweep.resume_dir={directory / 'darkchess'}", self.cycle.arguments(state, 60))
         self.assertEqual((legacy / "sweep_old.ini").read_text(), "historical tuned-discount observation\n")
         self.assertEqual(list((directory / "darkchess").glob("*.ini")), [])
+
+    def test_random_initialization_has_fresh_history_and_ignores_hero_weights(self):
+        state = self.state()
+        old_directory, _, old_manifest = self.cycle.manifest(state)
+        history = old_directory / "darkchess/sweep_previous.ini"
+        history.write_text("preserved warm-start search\n")
+        fresh = cycles.Cycle(self.cycle.directory, self.cycle.archive, gpus=6)
+        self.assertEqual(fresh.initialization, "random")
+        with patch.object(cycles, "POLICY_HIDDEN", 512), \
+             patch.object(cycles, "convert", side_effect=AssertionError("must not convert hero")), \
+             patch.object(cycles, "widen", side_effect=AssertionError("must not widen hero")):
+            args = dict(arg[2:].split("=", 1) for arg in fresh.arguments(state, 60))
+        self.assertEqual(args["base.load_model_path"], "None")
+        self.assertEqual(args["base.seed"], "73")
+        self.assertEqual(args["policy.hidden_size"], "512")
+        self.assertEqual(args["policy.num_layers"], "4")
+        self.assertEqual(args["train.learning_rate"], "0.003")
+        self.assertEqual(args["train.gae_lambda"], "0.95")
+        self.assertEqual(args["sweep.gpus"], "6")
+        self.assertEqual(args["selfplay.eval_paragon_id"], old_manifest["id"])
+        self.assertNotEqual(args["sweep.resume_dir"], str(old_directory / "darkchess"))
+        self.assertTrue(Path(args["base.log_dir"]).name.endswith("_random"))
+        self.assertEqual(list(Path(args["sweep.resume_dir"]).glob("*.ini")), [])
+        self.assertEqual(history.read_text(), "preserved warm-start search\n")
+        self.assertEqual(fresh.load()["hero_id"], state["hero_id"])
+
+    def test_random_qualification_rejects_checkpoint_load_and_zero_added_features(self):
+        config = configparser.ConfigParser(interpolation=None)
+        config["base"] = {"load_model_path": "None", "seed": "73"}
+        config["policy"] = {"hidden_size": "128", "num_layers": "1"}
+        count = 128 * (899 + 4674) + 3 * 128 * 128
+        values = array("f", [0.01]) * count
+        initial = self.root / "initial.bin"; initial.write_bytes(values.tobytes())
+        self.assertEqual(validate_initialization(config, initial, "random"), matches.digest(initial))
+        config["base"]["load_model_path"] = str(initial)
+        with self.assertRaisesRegex(ValueError, "must not load"):
+            validate_initialization(config, initial, "random")
+        config["base"]["load_model_path"] = "None"
+        config["base"]["seed"] = "74"
+        with self.assertRaisesRegex(ValueError, "fixed seed"):
+            validate_initialization(config, initial, "random")
+        config["base"]["seed"] = "73"
+        for row in range(4674):
+            start = 128 * 899 + row * 128 + 64
+            values[start:start+64] = array("f", [0]) * 64
+        initial.write_bytes(values.tobytes())
+        with self.assertRaisesRegex(ValueError, "full-width decoder"):
+            validate_initialization(config, initial, "random")
 
     def test_controller_expands_training_policy_and_preserves_archived_hero(self):
         state = self.state()
@@ -266,6 +315,7 @@ class ParagonTests(unittest.TestCase):
         self.assertEqual(call(), 1)
         for section, key, value in [("selfplay", "eval_paragon_id", "2"*64),
                                     ("base", "load_model_path", "/tmp/other.bin"),
+                                    ("base", "load_model_path", "None"),
                                     ("base", "observation_size", "901"),
                                     ("train", "entropy_schedule", "constant"),
                                     ("vec", "total_agents", "1024"),

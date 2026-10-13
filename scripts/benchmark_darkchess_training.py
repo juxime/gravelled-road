@@ -24,7 +24,7 @@ def main():
     parser.add_argument("--hero", help="Archived paragon ID to initialize from; default is the current hero")
     parser.add_argument("--cases", default="64:1024:4096,512:1024:4096,512:4096:16384,512:8192:32768,512:8192:65536,1024:4096:16384,1024:8192:32768")
     args = parser.parse_args()
-    cycle = Cycle()
+    cycle = Cycle(initialization="hero")
     state = cycle.load()
     hero_id = args.hero or state["hero_id"]
     hero = next((p for p in state["paragons"] if p["paragon_id"] == hero_id), None)

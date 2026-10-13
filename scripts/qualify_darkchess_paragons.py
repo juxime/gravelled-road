@@ -1,6 +1,7 @@
 #!/usr/bin/python3
-"""Short parallel GPU trials verify warm start, beta decay, evaluation and draining."""
+"""Short parallel GPU trials verify initialization, beta decay, evaluation and draining."""
 import argparse
+from array import array
 import configparser
 import json
 import math
@@ -9,15 +10,42 @@ from pathlib import Path
 import subprocess
 import time
 
-from darkchess_paragons import (Cycle, ROOT, SEARCH_PROFILE, TRAINER_NAME, CUDA_TEST_NAME,
-                               POLICY_HIDDEN, TOTAL_AGENTS, MINIBATCH_SIZE, HORIZON)
+from darkchess_paragons import (Cycle, ROOT, TRAINER_NAME, CUDA_TEST_NAME, search_profile,
+                               POLICY_HIDDEN, POLICY_LAYERS, TOTAL_AGENTS, MINIBATCH_SIZE, HORIZON,
+                               INITIALIZATION, INITIALIZATION_SEED)
 from evaluate_darkchess_paragons import atomic_json, digest
+
+
+def validate_initialization(config, initial, initialization):
+    load = config["base"]["load_model_path"]
+    initial_hash = digest(initial)
+    if initialization == "hero":
+        if load == "None" or initial_hash != digest(load):
+            raise ValueError("The policy did not start from the hero's exact converted weights")
+    else:
+        if load != "None" or config.getint("base", "seed") != INITIALIZATION_SEED:
+            raise ValueError("Random initialization must not load a checkpoint and must use the fixed seed")
+        hidden = config.getint("policy", "hidden_size")
+        layers = config.getint("policy", "num_layers")
+        values = array("f"); values.frombytes(Path(initial).read_bytes())
+        expected = hidden * (899 + 4674) + layers * 3 * hidden * hidden
+        if len(values) != expected or not all(math.isfinite(v) for v in values):
+            raise ValueError("Invalid random initialization checkpoint")
+        decoder = values[hidden * 899:hidden * (899 + 4674)]
+        if not any(decoder):
+            raise ValueError("Random decoder cannot be entirely zero")
+        # Widened P4 starts with extra decoder columns zero; random init does not.
+        if hidden > 64 and not any(decoder[row * hidden + col]
+                for row in range(4674) for col in range(64, hidden)):
+            raise ValueError("Random policy must initialize the full-width decoder")
+    return initial_hash
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", type=int, default=1)
     parser.add_argument("--report", type=Path, default=ROOT / "logs/darkchess_paragons/qualification.json")
+    parser.add_argument("--initialization", choices=["random", "hero"], default=INITIALIZATION)
     args = parser.parse_args()
     if args.gpus < 1:
         parser.error("--gpus must be positive")
@@ -28,7 +56,7 @@ def main():
     for device in devices[:args.gpus]:
         subprocess.run([str(ROOT / "build" / CUDA_TEST_NAME)], check=True,
                        env=dict(os.environ, CUDA_VISIBLE_DEVICES=device))
-    cycle = Cycle(gpus=args.gpus)
+    cycle = Cycle(gpus=args.gpus, initialization=args.initialization)
     state = cycle.load()
     tag = f'{os.environ.get("SLURM_JOB_ID", "local")}_{os.environ.get("SLURM_STEP_ID", "batch")}_{time.time_ns()}'
     logs = ROOT / "logs/paragon_qualification" / tag
@@ -62,10 +90,11 @@ def main():
                 or config.getint("train", "horizon") != HORIZON
                 or config.getint("policy", "hidden_size") < POLICY_HIDDEN):
             raise ValueError("Qualification must exercise the full production training shape")
+        if args.initialization == "random" and config.getint("policy", "num_layers") != POLICY_LAYERS:
+            raise ValueError("Random trials must use the configured layer count")
         run = weights / "darkchess" / config["base"]["run_id"]
         initial = run / "0000000000000000.bin"
-        if digest(initial) != digest(config["base"]["load_model_path"]):
-            raise ValueError("The trainable policy did not start from the hero's exact converted weights")
+        initial_hash = validate_initialization(config, initial, args.initialization)
         epochs = config.getint("metrics", "epoch")
         beta = config.getfloat("metrics", "train/entropy_beta")
         expected_beta = config.getfloat("train", "beta0") / epochs**config.getfloat("train", "beta_alpha")
@@ -81,11 +110,14 @@ def main():
         trials.append({"config": str(path), "gpu_offset": config.getint("base", "gpu_offset"),
                        "evaluation_backend": report["backend"], "evaluation_gpu_offset": report["gpu_offset"],
                        "epochs": epochs, "final_beta": beta, "games": report["total_games"],
-                       "warm_start_sha256": digest(initial)})
+                       "initialization": args.initialization, "initial_weights_sha256": initial_hash})
     if {trial["gpu_offset"] for trial in trials} != set(range(args.gpus)):
         raise ValueError("Parallel trials did not use disjoint GPUs")
+    if args.initialization == "random" and len({trial["initial_weights_sha256"] for trial in trials}) != 1:
+        raise ValueError("Every trial must start from the same seeded random network")
     result = {"passed": True, "gpu_count": args.gpus, "trials": trials, "evaluation_backend": "cuda_fp32",
-              "search_profile": SEARCH_PROFILE, "fixed_parameters": {"gamma": 1,
+              "initialization": args.initialization, "initialization_seed": INITIALIZATION_SEED,
+              "search_profile": search_profile(args.initialization), "fixed_parameters": {"gamma": 1,
                   "total_agents": TOTAL_AGENTS, "minibatch_size": MINIBATCH_SIZE, "horizon": HORIZON},
               "games": sum(trial["games"] for trial in trials), "paragons": len(state["paragons"]),
               "threshold_stopped_after_trials": len(trials), "checked_at_utc": time.time(),
