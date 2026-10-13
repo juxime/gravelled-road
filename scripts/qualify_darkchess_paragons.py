@@ -42,6 +42,21 @@ def validate_initialization(config, initial, initialization):
     return initial_hash
 
 
+def optimizer_updates_per_rollout(config):
+    # Half the boards face history; each such board still has one learner.
+    # The other boards have two learners. With the production settings this
+    # leaves 6,144 learner rows, not 4,096, and twelve minibatches per rollout.
+    agents = config.getint("vec", "total_agents")
+    buffers = config.getint("vec", "num_buffers")
+    if config.getint("env", "num_agents") != 2 or agents % (2 * buffers):
+        raise ValueError("Expected equally divided two-player Darkchess boards")
+    historical = 0
+    if config.getint("vec", "num_policies") > 1:
+        historical = buffers * int(config.getfloat("vec", "hist_policy_percent") * (agents // (2 * buffers)))
+    return int(config.getfloat("train", "replay_ratio") * (agents - historical)
+               * config.getint("train", "horizon") / config.getint("train", "minibatch_size"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gpus", type=int, default=1)
@@ -146,7 +161,8 @@ def main():
         if config.getint("env", "max_plies") != 10000:
             raise ValueError("Qualification must use the arena draw cap")
         updates = config.getint("metrics", "train/optimizer_updates")
-        if updates != config.getint("metrics", "epoch") * 8:
+        per_rollout = optimizer_updates_per_rollout(config)
+        if updates != config.getint("metrics", "epoch") * per_rollout:
             raise ValueError("Unexpected learner optimizer-update count")
         epochs = config.getint("metrics", "epoch")
         beta = config.getfloat("metrics", "train/entropy_beta")
@@ -168,6 +184,7 @@ def main():
         trials.append({"config": str(path), "gpu_offset": config.getint("base", "gpu_offset"),
                        "evaluation_backend": report["backend"], "evaluation_gpu_offset": report["gpu_offset"],
                        "epochs": epochs, "final_beta": beta, "games": report["total_games"],
+                       "optimizer_updates": updates, "optimizer_updates_per_rollout": per_rollout,
                        "teacher": args.teacher,
                        "teacher_kl": config.getfloat("metrics", "train/teacher_kl", fallback=0),
                        "teacher_coef0": config.getfloat("train", "teacher_coef0"),

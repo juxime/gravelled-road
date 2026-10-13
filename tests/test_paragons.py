@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import darkchess_paragons as cycles
 import evaluate_darkchess_paragons as matches
 from convert_darkchess_policy import convert, fp32
-from qualify_darkchess_paragons import validate_initialization
+from qualify_darkchess_paragons import validate_initialization, optimizer_updates_per_rollout
 from promotion_confidence import binomial_lower, confirmation_confidence
 
 
@@ -255,6 +255,18 @@ class ParagonTests(unittest.TestCase):
         initial.write_bytes(values.tobytes())
         with self.assertRaisesRegex(ValueError, "full-width decoder"):
             validate_initialization(config, initial, "random")
+
+    def test_optimizer_count_accounts_for_two_learners_on_selfplay_boards(self):
+        config = configparser.ConfigParser(interpolation=None)
+        config.read([ROOT / "config/default.ini", ROOT / "config/darkchess.ini"])
+        self.assertEqual(optimizer_updates_per_rollout(config), 12)
+        config["vec"]["total_agents"] = "1024"
+        config["train"]["minibatch_size"] = "4096"
+        self.assertEqual(optimizer_updates_per_rollout(config), 12)
+        config["vec"]["hist_policy_percent"] = "1"
+        self.assertEqual(optimizer_updates_per_rollout(config), 8)
+        config["vec"]["hist_policy_percent"] = "0"
+        self.assertEqual(optimizer_updates_per_rollout(config), 16)
 
     def test_teacher_is_separate_from_random_student_and_tunes_kl_strength(self):
         state = self.state()
