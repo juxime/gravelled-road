@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
-test -x build/puffer_darkchess_paragons_gpu_eval
+test -x build/puffer_darkchess_paragons_teacher
 test -x build/evaluate_darkchess_gpu
 test ! -f logs/darkchess_paragons/STOP || { echo 'Paragon STOP file exists.' >&2; exit 1; }
 /usr/bin/python3 scripts/darkchess_paragons.py verify

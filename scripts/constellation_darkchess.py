@@ -46,7 +46,8 @@ def _generate(args):
             if status.get("cycle") == state["cycle"] and status.get("cycle_directory"):
                 logs = Path(status["cycle_directory"])
             else:
-                logs = registry.parent / "cycles" / cycle_name(state, status.get("initialization", "random"))
+                logs = registry.parent / "cycles" / cycle_name(state,
+                    status.get("initialization", "random"), status.get("teacher", "hero"))
         else:
             logs = ROOT / "logs/darkchess_selfplay" if (ROOT / "logs/darkchess_selfplay/league.json").exists() else ROOT / "logs/darkchess_continuous"
     cache_path = ROOT / "resources/constellation/experiments.ini"

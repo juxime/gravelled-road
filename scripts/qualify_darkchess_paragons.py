@@ -12,7 +12,7 @@ import time
 
 from darkchess_paragons import (Cycle, ROOT, TRAINER_NAME, CUDA_TEST_NAME, search_profile,
                                POLICY_HIDDEN, POLICY_LAYERS, TOTAL_AGENTS, MINIBATCH_SIZE, HORIZON,
-                               INITIALIZATION, INITIALIZATION_SEED)
+                               INITIALIZATION, INITIALIZATION_SEED, TEACHER)
 from evaluate_darkchess_paragons import atomic_json, digest
 
 
@@ -46,6 +46,7 @@ def main():
     parser.add_argument("--gpus", type=int, default=1)
     parser.add_argument("--report", type=Path, default=ROOT / "logs/darkchess_paragons/qualification.json")
     parser.add_argument("--initialization", choices=["random", "hero"], default=INITIALIZATION)
+    parser.add_argument("--teacher", choices=["hero", "none"], default=TEACHER)
     args = parser.parse_args()
     if args.gpus < 1:
         parser.error("--gpus must be positive")
@@ -56,7 +57,7 @@ def main():
     for device in devices[:args.gpus]:
         subprocess.run([str(ROOT / "build" / CUDA_TEST_NAME)], check=True,
                        env=dict(os.environ, CUDA_VISIBLE_DEVICES=device))
-    cycle = Cycle(gpus=args.gpus, initialization=args.initialization)
+    cycle = Cycle(gpus=args.gpus, initialization=args.initialization, teacher=args.teacher)
     state = cycle.load()
     tag = f'{os.environ.get("SLURM_JOB_ID", "local")}_{os.environ.get("SLURM_STEP_ID", "batch")}_{time.time_ns()}'
     logs = ROOT / "logs/paragon_qualification" / tag
@@ -95,11 +96,31 @@ def main():
         run = weights / "darkchess" / config["base"]["run_id"]
         initial = run / "0000000000000000.bin"
         initial_hash = validate_initialization(config, initial, args.initialization)
+        if config.getint("base", "rollout_layout_version") != 2:
+            raise ValueError("Qualification must use the fixed large-rollout layout")
+        if args.teacher == "hero":
+            if not config.getint("teacher", "enabled"):
+                raise ValueError("Teacher regularization must be enabled")
+            if (config.getint("sweep.train.teacher_coef0", "enabled") != 1
+                    or config.getint("sweep.train.teacher_alpha", "enabled") != 1):
+                raise ValueError("Protein must tune teacher KL strength and decay")
+            if digest(config["teacher"]["model_path"]) != config["teacher"]["weights_sha256"]:
+                raise ValueError("Teacher checkpoint changed")
+            if config.getfloat("metrics", "train/teacher_unchanged") != 1:
+                raise ValueError("Teacher weights were not frozen")
+            kl = config.getfloat("metrics", "train/teacher_kl")
+            if not math.isfinite(kl) or kl < -1e-5:
+                raise ValueError("Invalid teacher KL loss")
         epochs = config.getint("metrics", "epoch")
         beta = config.getfloat("metrics", "train/entropy_beta")
         expected_beta = config.getfloat("train", "beta0") / epochs**config.getfloat("train", "beta_alpha")
         if not math.isclose(beta, expected_beta, rel_tol=1e-6):
             raise ValueError("Logged entropy coefficient does not follow the requested power law")
+        if args.teacher == "hero":
+            coefficient = config.getfloat("metrics", "train/teacher_coef")
+            expected = config.getfloat("train", "teacher_coef0") / epochs**config.getfloat("train", "teacher_alpha")
+            if not math.isclose(coefficient, expected, rel_tol=1e-6):
+                raise ValueError("Teacher coefficient did not follow the tuned schedule")
         report = json.loads((run / "paragon_eval.json").read_text())
         if report.get("backend") != "cuda_fp32" or report.get("gpu_offset") != config.getint("base", "gpu_offset"):
             raise ValueError("Training and paragon evaluation must use the same assigned GPU")
@@ -110,6 +131,10 @@ def main():
         trials.append({"config": str(path), "gpu_offset": config.getint("base", "gpu_offset"),
                        "evaluation_backend": report["backend"], "evaluation_gpu_offset": report["gpu_offset"],
                        "epochs": epochs, "final_beta": beta, "games": report["total_games"],
+                       "teacher": args.teacher,
+                       "teacher_kl": config.getfloat("metrics", "train/teacher_kl", fallback=0),
+                       "teacher_coef0": config.getfloat("train", "teacher_coef0"),
+                       "teacher_alpha": config.getfloat("train", "teacher_alpha"),
                        "initialization": args.initialization, "initial_weights_sha256": initial_hash})
     if {trial["gpu_offset"] for trial in trials} != set(range(args.gpus)):
         raise ValueError("Parallel trials did not use disjoint GPUs")
@@ -117,7 +142,8 @@ def main():
         raise ValueError("Every trial must start from the same seeded random network")
     result = {"passed": True, "gpu_count": args.gpus, "trials": trials, "evaluation_backend": "cuda_fp32",
               "initialization": args.initialization, "initialization_seed": INITIALIZATION_SEED,
-              "search_profile": search_profile(args.initialization), "fixed_parameters": {"gamma": 1,
+              "teacher": args.teacher,
+              "search_profile": search_profile(args.initialization, args.teacher), "fixed_parameters": {"gamma": 1,
                   "total_agents": TOTAL_AGENTS, "minibatch_size": MINIBATCH_SIZE, "horizon": HORIZON},
               "games": sum(trial["games"] for trial in trials), "paragons": len(state["paragons"]),
               "threshold_stopped_after_trials": len(trials), "checked_at_utc": time.time(),

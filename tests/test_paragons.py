@@ -28,7 +28,7 @@ class ParagonTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.cycle = cycles.Cycle(self.root / "state", self.root / "archive", initialization="hero")
+        self.cycle = cycles.Cycle(self.root / "state", self.root / "archive", initialization="hero", teacher="none")
 
     def model(self, index, observations=899):
         folder = self.root / f"model{index}"
@@ -112,7 +112,7 @@ class ParagonTests(unittest.TestCase):
         old_directory, _, old_manifest = self.cycle.manifest(state)
         history = old_directory / "darkchess/sweep_previous.ini"
         history.write_text("preserved warm-start search\n")
-        fresh = cycles.Cycle(self.cycle.directory, self.cycle.archive, gpus=6)
+        fresh = cycles.Cycle(self.cycle.directory, self.cycle.archive, gpus=6, teacher="none")
         self.assertEqual(fresh.initialization, "random")
         with patch.object(cycles, "POLICY_HIDDEN", 512), \
              patch.object(cycles, "convert", side_effect=AssertionError("must not convert hero")), \
@@ -154,6 +154,32 @@ class ParagonTests(unittest.TestCase):
         initial.write_bytes(values.tobytes())
         with self.assertRaisesRegex(ValueError, "full-width decoder"):
             validate_initialization(config, initial, "random")
+
+    def test_teacher_is_separate_from_random_student_and_tunes_kl_strength(self):
+        state = self.state()
+        hero = state["paragons"][-1]
+        original_hash = matches.digest(hero["weights"])
+        cycle = cycles.Cycle(self.cycle.directory, self.cycle.archive, gpus=6)
+        with patch.object(cycles, "POLICY_HIDDEN", 512):
+            args = dict(arg[2:].split("=", 1) for arg in cycle.arguments(state, 60))
+        self.assertEqual(args["base.load_model_path"], "None")
+        self.assertEqual(args["base.rollout_layout_version"], "2")
+        self.assertEqual(args["policy.hidden_size"], "512")
+        self.assertEqual(args["teacher.enabled"], "1")
+        self.assertEqual(args["teacher.hidden_size"], str(hero["hidden"]))
+        self.assertEqual(args["teacher.num_layers"], str(hero["layers"]))
+        self.assertEqual(matches.digest(args["teacher.model_path"]), args["teacher.weights_sha256"])
+        self.assertEqual(matches.digest(hero["weights"]), original_hash)
+        self.assertEqual(args["sweep.train.teacher_coef0.enabled"], "1")
+        self.assertEqual(args["sweep.train.teacher_alpha.enabled"], "1")
+        self.assertIn("_mask64_random_teacher", args["sweep.resume_dir"])
+        plain = cycles.Cycle(self.cycle.directory, self.cycle.archive, teacher="none")
+        self.assertNotEqual(plain.manifest(state)[0], cycle.manifest(state)[0])
+        config = configparser.ConfigParser(interpolation=None)
+        config.read(ROOT / "config/darkchess.ini")
+        self.assertEqual(config["sweep.train.teacher_coef0"]["distribution"], "log_normal")
+        self.assertEqual(config.getfloat("sweep.train.teacher_coef0", "min"), 0.001)
+        self.assertEqual(config.getfloat("sweep.train.teacher_coef0", "max"), 10)
 
     def test_controller_expands_training_policy_and_preserves_archived_hero(self):
         state = self.state()
@@ -338,6 +364,24 @@ class ParagonTests(unittest.TestCase):
                 del changed["sweep.train.gamma"]["enabled"]
             with old.open("w") as stream: changed.write(stream)
             self.assertEqual(call(), -1, mode)
+
+        # A new layout or a different teacher cannot inherit old objective data.
+        teacher = configparser.ConfigParser(interpolation=None); teacher.read_dict(config)
+        teacher["base"]["rollout_layout_version"] = "2"
+        teacher["teacher"].update(enabled="1", model_path="/tmp/p4.bin", weights_sha256="1"*64)
+        with old.open("w") as stream: teacher.write(stream)
+        with current.open("w") as stream: teacher.write(stream)
+        self.assertEqual(call(), 1)
+        for section, key, value in [("base", "rollout_layout_version", "0"),
+                                   ("teacher", "enabled", "0"),
+                                   ("teacher", "model_path", "/tmp/different.bin"),
+                                   ("teacher", "weights_sha256", "2"*64),
+                                   ("teacher", "hidden_size", "128"),
+                                   ("teacher", "num_layers", "2")]:
+            changed = configparser.ConfigParser(interpolation=None);changed.read_dict(teacher)
+            changed[section][key] = value
+            with old.open("w") as stream: changed.write(stream)
+            self.assertEqual(call(), -1, (section, key))
 
 
 if __name__ == "__main__":

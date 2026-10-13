@@ -47,7 +47,7 @@ link_flags=(-L"$nccl_lib" -l:libnccl.so.2
     -Xlinker=-rpath -Xlinker="$cuda_root/lib64")
 "$cuda_root/bin/nvcc" "${cuda_flags[@]}" --fmad=false scripts/evaluate_darkchess_gpu.cu \
     -L"$cuda_root/lib64" -lcublas -lgomp -lm \
-    -Xlinker=-rpath -Xlinker="$cuda_root/lib64" -o build/evaluate_darkchess_gpu
+    -Xlinker=-rpath -Xlinker="$cuda_root/lib64" -o "${DARKCHESS_EVAL_OUT:-build/evaluate_darkchess_gpu}"
 "$cuda_root/bin/nvcc" "${cuda_flags[@]}" -DPUFFERLIB_BUILD_MAIN src/pufferl.cu \
     "${link_flags[@]}" -o "${DARKCHESS_TRAINER_OUT:-build/puffer_darkchess}"
 "$cuda_root/bin/nvcc" "${cuda_flags[@]}" tests/test_darkchess_cuda.cu \

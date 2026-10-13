@@ -60,7 +60,8 @@ constexpr cublasComputeType_t CUBLAS_COMPUTE = CUBLAS_COMPUTE_32F;
 
 #define PUF_MAX_DIMS 8
 #define BLOCK_SIZE 256
-int grid_size(int N) {
+int grid_size(int64_t N) {
+    assert(N >= 0 && N <= (int64_t)INT_MAX * BLOCK_SIZE);
     return (N + BLOCK_SIZE - 1) / BLOCK_SIZE;
 }
 
@@ -320,6 +321,8 @@ typedef struct {
     float ent_coef;
     float beta0, beta_alpha;
     bool power_law_entropy;
+    bool teacher_enabled;
+    float teacher_coef0, teacher_alpha;
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
     float gamma;
@@ -364,13 +367,14 @@ struct RolloutBuf {
     Prec rewards;
     Prec terminals;
     Prec action_mask;   // (horizon, agents, mask_size)
+    Prec teacher_probs; // optional frozen-teacher targets, same layout as mask
 };
 
 // Buffers are initialized as raw structs with only shape information.
 // alloc_register stores the shape and data pointer.
 // Memory is only allocated after all buffers are registered.
 void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
-        int T, int B, int input_size, int num_atns, int mask_size) {
+        int T, int B, int input_size, int num_atns, int mask_size, bool teacher = false) {
     memset(bufs, 0, sizeof(*bufs));
     bufs->observations = {.shape = {T, B, input_size}};
     bufs->actions      = {.shape = {T, B, num_atns}};
@@ -387,6 +391,10 @@ void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
         alloc_register(alloc, prec_fields[i]);
     }
     alloc_register(alloc, &bufs->actions);
+    if (teacher) {
+        bufs->teacher_probs = {.shape = {T, B, mask_size}};
+        alloc_register(alloc, &bufs->teacher_probs);
+    }
 }
 
 // Rank-2 or rank-3 time-major tensor. F==0 means rank-2 (zero-terminated shape);
@@ -420,6 +428,8 @@ RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
     view.rewards      = puf_time_view(base->rewards,      start_t, T);
     view.terminals    = puf_time_view(base->terminals,    start_t, T);
     view.action_mask  = puf_time_view(base->action_mask,  start_t, T);
+    if (base->teacher_probs.data)
+        view.teacher_probs = puf_time_view(base->teacher_probs, start_t, T);
     return view;
 }
 
@@ -519,6 +529,7 @@ const char* LOSS_NAMES[] = {
     "loss/kl",
     "loss/clipfrac",
     "importance",
+    "loss/teacher_kl",
 };
 
 typedef struct {
@@ -531,6 +542,8 @@ typedef struct {
 typedef struct PuffeRL {
     Policy* policies;        // [num_policies]; policies[0] trainable, rest frozen
     int num_policies;
+    Policy teacher;          // separate frozen policy, never an optimizer target
+    uint64_t teacher_initial_hash;
     Weights actor_weights; // async rollout snapshot of policies[0]; unused when async=0
     Activations train_activs;
     Allocator weight_alloc;      // async actor weights
@@ -869,6 +882,21 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         }
 
         Prec dec = arch_forward(&pol->arch, *w, *acts, obs_b, *st, stream);
+
+        if (!pol->frozen && hypers->teacher_enabled) {
+            Policy* teacher = &pufferl->teacher;
+            Prec* teacher_state = &teacher->buffer_states[buf];
+            int state_count = numel(teacher_state->shape);
+            zero_term_state<<<grid_size(state_count), BLOCK_SIZE, 0, stream>>>(
+                *teacher_state, env->terminals, 0, sub, n);
+            // The teacher receives exactly the learner's observation sequence,
+            // including non-moving plies. It never supplies environment actions.
+            Prec teacher_dec = arch_forward(&teacher->arch, teacher->weights,
+                teacher->buf_acts[buf], obs_b, *teacher_state, stream);
+            Prec targets = puf_slice(rollouts.teacher_probs, t, sub, n);
+            teacher_probabilities<<<n, 256, 0, stream>>>(
+                teacher_dec.data, mask_b.data, targets.data, mask_size);
+        }
 
         Prec p_logstd = {};
         DecoderWeights* dw = (DecoderWeights*)w->decoder;
@@ -1228,6 +1256,12 @@ static void env_restart(PuffeRL* p) {
             cudaMemset(st->data, 0, numel(st->shape) * sizeof(precision_t));
         }
     }
+    if (p->hypers.teacher_enabled) {
+        for (int i = 0; i < vec->buffers; i++) {
+            Prec* st = &p->teacher.buffer_states[i];
+            cudaMemset(st->data, 0, numel(st->shape) * sizeof(precision_t));
+        }
+    }
     cudaDeviceSynchronize();
 }
 
@@ -1417,29 +1451,29 @@ static Float slice_rows(Float p, int off, int n) {
 // Two types: actions are float32 (large discrete IDs); everything else is Prec.
 __global__ void transpose_102(precision_t* dst, const precision_t* src,
         int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)A * B * C;
     if (idx >= total) {
         return;
     }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
+    int64_t a = idx / ((int64_t)B * C);
+    int64_t rem = idx % ((int64_t)B * C);
+    int64_t b = rem / C;
+    int64_t c = rem % C;
     dst[b * A * C + a * C + c] = src[idx];
 }
 
 #if !defined(PRECISION_FLOAT)
 __global__ void transpose_102(float* dst, const float* src, int A, int B, int C) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = A * B * C;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)A * B * C;
     if (idx >= total) {
         return;
     }
-    int a = idx / (B * C);
-    int rem = idx % (B * C);
-    int b = rem / C;
-    int c = rem % C;
+    int64_t a = idx / ((int64_t)B * C);
+    int64_t rem = idx % ((int64_t)B * C);
+    int64_t b = rem / C;
+    int64_t c = rem % C;
     dst[b * A * C + a * C + c] = src[idx];
 }
 #endif
@@ -1478,9 +1512,9 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     int obs_size = (int)src.observations.shape[2];
     int num_atns = (int)src.actions.shape[2];
     int mask_c = src.action_mask.shape[2];
-    transpose_102<<<grid_size(T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<grid_size((int64_t)T * B * obs_size), BLOCK_SIZE, 0, stream>>>(
         rollouts->observations.data, src.observations.data, T, B, obs_size);
-    transpose_102<<<grid_size(T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<grid_size((int64_t)T * B * num_atns), BLOCK_SIZE, 0, stream>>>(
         rollouts->actions.data, src.actions.data, T, B, num_atns);
     transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
         rollouts->logprobs.data, src.logprobs.data, T, B, 1);
@@ -1490,8 +1524,13 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         rollouts->terminals.data, src.terminals.data, T, B, 1);
     transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
         rollouts->values.data, src.values.data, T, B, 1);
-    transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
+    transpose_102<<<grid_size((int64_t)T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
         rollouts->action_mask.data, src.action_mask.data, T, B, mask_c);
+    if (hypers->teacher_enabled) {
+        transpose_102<<<grid_size((int64_t)T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
+            rollouts->teacher_probs.data, src.teacher_probs.data, T, B, mask_c);
+    }
+    assert(cudaGetLastError() == cudaSuccess && "Rollout transpose launch failed");
 
     clamp_precision_kernel<<<grid_size(
         numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
@@ -1529,6 +1568,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         graph.mb_rewards = slice_rows(rollouts->rewards, dest_off, Nmb);
         graph.mb_values = slice_rows(rollouts->values, dest_off, Nmb);
         graph.mb_action_mask = slice_rows(rollouts->action_mask, dest_off, Nmb);
+        if (hypers->teacher_enabled)
+            graph.mb_teacher_probs = slice_rows(rollouts->teacher_probs, dest_off, Nmb);
         graph.mb_state = pufferl->train_state;
         DecoderWeights* dw_train = (DecoderWeights*)primary->weights.decoder;
         Prec p_logstd = {};
@@ -1612,6 +1653,10 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     }
     // Host write + H2D stay outside the graph; device ptr is what kernels read.
     cudaMemcpyAsync(pufferl->ppo_bufs.ent_coef, &current_ent_coef,
+        sizeof(float), cudaMemcpyHostToDevice, train_stream);
+    float teacher_coef = hypers->teacher_enabled
+        ? puf_power_law_beta(hypers->teacher_coef0, hypers->teacher_alpha, current_epoch) : 0.0f;
+    cudaMemcpyAsync(pufferl->ppo_bufs.teacher_coef, &teacher_coef,
         sizeof(float), cudaMemcpyHostToDevice, train_stream);
     int slot = hypers->async ? pufferl->async_ready_slot : 0;
     int total_minibatches = puf_learner_minibatches(hypers->num_buffers,
@@ -1791,6 +1836,16 @@ static void master_weights_setup(Float* mw, Prec* param,
     }
 }
 
+static uint64_t policy_parameter_hash(Policy* policy) {
+    size_t bytes = numel(policy->param.shape) * sizeof(precision_t);
+    unsigned char* data = (unsigned char*)malloc(bytes);
+    assert(data && cudaMemcpy(data, policy->param.data, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < bytes; i++) hash = (hash ^ data[i]) * UINT64_C(1099511628211);
+    free(data);
+    return hash;
+}
+
 PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     Hypers hypers = {
         .horizon = puf_ini_get(ini, "train", "horizon"),
@@ -1813,6 +1868,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .beta0 = puf_ini_get(ini, "train", "beta0"),
         .beta_alpha = puf_ini_get(ini, "train", "beta_alpha"),
         .power_law_entropy = !strcmp(puf_ini_get_str(ini, "train", "entropy_schedule"), "power_law"),
+        .teacher_enabled = puf_ini_get(ini, "teacher", "enabled") != 0,
+        .teacher_coef0 = puf_ini_get(ini, "train", "teacher_coef0"),
+        .teacher_alpha = puf_ini_get(ini, "train", "teacher_alpha"),
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
         .gamma = puf_ini_get(ini, "train", "gamma"),
@@ -1888,6 +1946,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     assert(!(n_cont > 0 && n_disc > 0)
         && "mixed continuous/discrete action spaces not supported");
     bool is_continuous = n_cont > 0;
+    assert(!hypers.teacher_enabled || (!is_continuous && NUM_ATNS == 1
+        && isfinite(hypers.teacher_coef0) && hypers.teacher_coef0 >= 0
+        && isfinite(hypers.teacher_alpha) && hypers.teacher_alpha >= 0));
     pufferl->is_continuous = is_continuous;
     vec->num_policies = num_policies;
     vec->policy_layout = (int*)calloc(1, (vec->num_policies + 1) * sizeof(int));
@@ -1985,6 +2046,26 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     }
 
     // Train-only extras on policies[0] (trainable).
+    if (hypers.teacher_enabled) {
+        Policy* teacher = &pufferl->teacher;
+        teacher->frozen = true;
+        int h = puf_ini_get(ini, "teacher", "hidden_size");
+        int L = puf_ini_get(ini, "teacher", "num_layers");
+        int learners = vec->policy_layout[1];
+        assert(h > 0 && L > 0);
+        teacher->arch = build_arch(input_size, h, L,
+            decoder_output_size, false, hypers.horizon);
+        teacher->weights = weights_create(&teacher->arch, &teacher->params_alloc);
+        teacher->buf_acts = (Activations*)calloc(num_buffers, sizeof(Activations));
+        teacher->buffer_states = (Prec*)calloc(num_buffers, sizeof(Prec));
+        for (int i = 0; i < num_buffers; i++) {
+            teacher->buf_acts[i] = arch_reg_rollout(&teacher->arch,
+                teacher->weights, &teacher->activ_alloc, learners);
+            teacher->buffer_states[i] = {.shape = {L, learners, h}};
+            alloc_register(&teacher->activ_alloc, &teacher->buffer_states[i]);
+        }
+    }
+
     Policy* primary = &pufferl->policies[0];
     if (hypers.async) {
         pufferl->actor_weights = weights_create(
@@ -1998,7 +2079,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     pufferl->async_num_slots = async_slots;
     int rollout_horizon = async_slots * horizon;
     register_rollout_buffers(&pufferl->rollouts,
-        acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n);
+        acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n, hypers.teacher_enabled);
     // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
     if (!hypers.reset_every_horizon) {
         pufferl->rollouts.initial_states = {
@@ -2007,7 +2088,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     }
     register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
     register_rollout_buffers(&pufferl->train_rollouts,
-        acts, total_agents, horizon, input_size, num_action_heads, act_n);
+        acts, total_agents, horizon, input_size, num_action_heads, act_n, hypers.teacher_enabled);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, is_continuous);
     pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
@@ -2054,6 +2135,22 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         Policy* pol = &pufferl->policies[b];
         master_weights_setup(&pol->master_weights, &pol->param,
             !pol->frozen, pufferl->default_stream);
+    }
+    if (hypers.teacher_enabled) {
+        Policy* teacher = &pufferl->teacher;
+        alloc_create(&teacher->params_alloc);
+        alloc_create(&teacher->activ_alloc);
+        teacher->param = {.data = (precision_t*)teacher->params_alloc.mem,
+                         .shape = {teacher->params_alloc.total_elems}};
+        master_weights_setup(&teacher->master_weights, &teacher->param, false, pufferl->default_stream);
+        const char* path = puf_ini_get_str(ini, "teacher", "model_path");
+        struct stat st;
+        assert(strcmp(path, "None") && stat(path, &st) == 0
+            && st.st_size == (off_t)(numel(teacher->master_weights.shape) * sizeof(float))
+            && "Teacher checkpoint must match its own architecture");
+        puf_load_weights_into(teacher->master_weights, teacher->param, pufferl->default_stream, path);
+        assert(cudaStreamSynchronize(pufferl->default_stream) == cudaSuccess);
+        pufferl->teacher_initial_hash = policy_parameter_hash(teacher);
     }
     if (hypers.async) {
         puf_copy(&pufferl->actor_param, &primary->param, pufferl->default_stream);
@@ -3339,6 +3436,10 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             dict_set(&new_log, "train/entropy_beta", puf_power_law_beta(
                 pufferl->hypers.beta0, pufferl->hypers.beta_alpha, pufferl->epoch - 1));
         }
+        if (pufferl->hypers.teacher_enabled) {
+            dict_set(&new_log, "train/teacher_coef", puf_power_law_beta(
+                pufferl->hypers.teacher_coef0, pufferl->hypers.teacher_alpha, pufferl->epoch - 1));
+        }
 
         vec_log(pufferl->vec, &new_log, 1);
         float losses_host[NUM_LOSSES];
@@ -3347,6 +3448,11 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         float inv_n = losses_host[LOSS_N] > 0 ? 1.0f / losses_host[LOSS_N] : 0.0f;
         for (int i = 0; i < LOSS_N; i++) {
             dict_set(&new_log, LOSS_NAMES[i], losses_host[i] * inv_n);
+        }
+        if (pufferl->hypers.teacher_enabled) {
+            // Durable INI artifacts omit generic loss/* fields. Preserve this
+            // diagnostic for qualification and inspection of the tuned penalty.
+            dict_set(&new_log, "train/teacher_kl", losses_host[LOSS_TEACHER_KL] * inv_n);
         }
         cudaMemset(pufferl->losses, 0, NUM_LOSSES * sizeof(float));
 
@@ -3389,6 +3495,12 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             puf_log_history_add(&log_history, &last_log);
         }
         dict_clear(&new_log);
+    }
+
+    if (pufferl->hypers.teacher_enabled) {
+        assert(policy_parameter_hash(&pufferl->teacher) == pufferl->teacher_initial_hash
+            && "Frozen teacher weights changed during training");
+        dict_set(&last_log, "train/teacher_unchanged", 1);
     }
 
     // TrainResult curve: bin-mean over log_history (same as artifact metrics).

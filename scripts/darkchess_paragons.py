@@ -26,28 +26,32 @@ POLICY_HIDDEN = 512
 POLICY_LAYERS = 4
 INITIALIZATION = "random"
 INITIALIZATION_SEED = 73
+TEACHER = "hero"
 TOTAL_AGENTS = 8192
 MINIBATCH_SIZE = 32768
 HORIZON = 64
 CHECKPOINT_INTERVAL = max(1, 6553600 // (TOTAL_AGENTS * HORIZON))
-BASE_SEARCH_PROFILE = "gamma1_h512_a8192_m32768"
-TRAINER_NAME = "puffer_darkchess_paragons_gpu_eval"
-CUDA_TEST_NAME = "test_darkchess_paragons_gpu_eval_cuda"
+BASE_SEARCH_PROFILE = "gamma1_h512_a8192_m32768_mask64"
+TRAINER_NAME = "puffer_darkchess_paragons_teacher"
+CUDA_TEST_NAME = "test_darkchess_paragons_teacher_cuda"
 
 
-def search_profile(initialization=INITIALIZATION):
+def search_profile(initialization=INITIALIZATION, teacher=TEACHER):
     if initialization not in ("random", "hero"):
         raise ValueError("Initialization must be random or hero")
-    return BASE_SEARCH_PROFILE + ("_random" if initialization == "random" else "")
+    if teacher not in ("hero", "none"):
+        raise ValueError("Teacher must be hero or none")
+    return (BASE_SEARCH_PROFILE + ("_random" if initialization == "random" else "")
+            + ("_teacher" if teacher == "hero" else ""))
 
 
 SEARCH_PROFILE = search_profile()
 
 
-def cycle_name(state, initialization=INITIALIZATION):
+def cycle_name(state, initialization=INITIALIZATION, teacher=TEACHER):
     # Keep different training shapes in separate searches. All historical
     # results and immutable opponent archives remain available.
-    return f'cycle_{state["cycle"]:04d}_{search_profile(initialization)}'
+    return f'cycle_{state["cycle"]:04d}_{search_profile(initialization, teacher)}'
 
 
 def now():
@@ -90,12 +94,13 @@ def freeze_copy(source, target):
 
 class Cycle:
     def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate_gpu, gpus=1,
-                 initialization=INITIALIZATION):
+                 initialization=INITIALIZATION, teacher=TEACHER):
         if not isinstance(gpus, int) or gpus < 1:
             raise ValueError("GPU count must be a positive integer")
         self.gpus = gpus
-        search_profile(initialization)
+        search_profile(initialization, teacher)
         self.initialization = initialization
+        self.teacher = teacher
         self.directory, self.archive, self.evaluate = Path(state).resolve(), Path(archive).resolve(), evaluator
         self.registry = self.directory / "registry.json"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -122,7 +127,7 @@ class Cycle:
         return row
 
     def manifest(self, state):
-        directory = self.directory / "cycles" / cycle_name(state, self.initialization)
+        directory = self.directory / "cycles" / cycle_name(state, self.initialization, self.teacher)
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "darkchess").mkdir(exist_ok=True)
         manifest = make_manifest(state["paragons"], state["hero_id"])
@@ -255,6 +260,7 @@ class Cycle:
         values = {
             "base.observation_size": 899, "base.load_model_path": initial,
             "base.seed": INITIALIZATION_SEED,
+            "base.rollout_layout_version": 2,
             "base.log_dir": directory, "base.checkpoint_dir": ROOT / "checkpoints/darkchess_paragons" / directory.name,
             "base.checkpoint_interval": CHECKPOINT_INTERVAL,
             "policy.hidden_size": hidden, "policy.num_layers": layers,
@@ -278,7 +284,18 @@ class Cycle:
             "selfplay.eval_paragon_threads": state["threads"], "selfplay.eval_paragon_manifest": path,
             "selfplay.eval_paragon_id": manifest["id"],
             "selfplay.eval_paragon_binary": ROOT / "scripts/evaluate_darkchess_paragons_gpu.py",
+            "teacher.enabled": int(self.teacher == "hero"),
+            "teacher.model_path": "None", "teacher.weights_sha256": "None",
+            "teacher.hidden_size": hero["hidden"], "teacher.num_layers": hero["layers"],
+            "train.teacher_coef0": 1, "train.teacher_alpha": 0.5,
+            "sweep.train.teacher_coef0.enabled": int(self.teacher == "hero"),
+            "sweep.train.teacher_alpha.enabled": int(self.teacher == "hero"),
         }
+        if self.teacher == "hero":
+            teacher_path = Path(hero["weights"]).with_name("training_format2.bin")
+            conversion = convert(hero["weights"], teacher_path, hero["hidden"], hero["layers"])
+            atomic_json(teacher_path.with_suffix(".json"), conversion)
+            values.update({"teacher.model_path": teacher_path, "teacher.weights_sha256": digest(teacher_path)})
         return [f"--{key}={value}" for key, value in values.items()]
 
     def candidates(self, state):
@@ -312,8 +329,12 @@ class Cycle:
             "job_id": os.environ.get("SLURM_JOB_ID"), "step_id": os.environ.get("SLURM_STEP_ID"),
             "entropy_schedule": state["entropy_schedule"], "gpu_count": self.gpus,
             "parallel_trials": self.gpus, "controller_pid": os.getpid(),
-            "search_profile": search_profile(self.initialization),
+            "search_profile": search_profile(self.initialization, self.teacher),
             "initialization": self.initialization, "initialization_seed": INITIALIZATION_SEED,
+            "teacher": self.teacher, "teacher_id": state["hero_id"] if self.teacher == "hero" else None,
+            "teacher_loss": "KL(teacher || student) over legal moves" if self.teacher == "hero" else None,
+            "teacher_schedule": "teacher_coef0 / (1 + epoch)^teacher_alpha",
+            "rollout_layout_version": 2,
             "evaluation_backend": "cuda_fp32",
             "fixed_parameters": {"gamma": 1,
                 "hidden_size": POLICY_HIDDEN if self.initialization == "random" else max(POLICY_HIDDEN, hero["hidden"]),
@@ -384,12 +405,14 @@ def main():
                         help="Concurrent one-GPU Protein trials sharing this cycle's search history")
     parser.add_argument("--initialization", choices=["random", "hero"], default=INITIALIZATION,
                         help="Random weights (default) or the converted/widened archived hero; histories are separate")
+    parser.add_argument("--teacher", choices=["hero", "none"], default=TEACHER,
+                        help="Frozen hero KL regularizer (default), or an independently logged ablation")
     args = parser.parse_args()
     if args.max_seconds < 1:
         parser.error("--max-seconds must be positive")
     if args.gpus < 1:
         parser.error("--gpus must be positive")
-    cycle = Cycle(args.state, args.archive, gpus=args.gpus, initialization=args.initialization)
+    cycle = Cycle(args.state, args.archive, gpus=args.gpus, initialization=args.initialization, teacher=args.teacher)
     if args.mode == "verify":
         state = cycle.load()
         print(json.dumps({"cycle": state["cycle"], "paragons": len(state["paragons"]), "hero_id": state["hero_id"]}))

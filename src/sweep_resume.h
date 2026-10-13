@@ -30,6 +30,24 @@ static int sweep_history_read(Ini* old, Ini* current, SweepParam* params,
     DictItem* c = sweep_find(old, "metrics", "uptime");
     if (!y || !c || y->len || c->len || !isfinite(y->value)
             || !isfinite(c->value) || c->value <= 0) return 0;
+    DictItem* layout = sweep_find(current, "base", "rollout_layout_version");
+    if (layout && layout->value > 0) {
+        DictItem* prior = sweep_find(old, "base", "rollout_layout_version");
+        if (!prior || prior->value != layout->value) return -1;
+    }
+    DictItem* teacher = sweep_find(current, "teacher", "enabled");
+    DictItem* old_teacher = sweep_find(old, "teacher", "enabled");
+    int use_teacher = teacher && teacher->value != 0;
+    int used_teacher = old_teacher && old_teacher->value != 0;
+    if (use_teacher != used_teacher) return -1;
+    if (use_teacher) {
+        const char* fields[] = {"model_path", "weights_sha256", "hidden_size", "num_layers"};
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+            DictItem* a = sweep_find(old, "teacher", fields[i]);
+            DictItem* b = sweep_find(current, "teacher", fields[i]);
+            if (!a || !b || !a->str || !b->str || strcmp(a->str, b->str)) return -1;
+        }
+    }
     DictItem* paragon_games = sweep_find(current, "selfplay", "eval_paragon_games");
     if (paragon_games && paragon_games->value > 0) {
         const char* fields[][2] = {

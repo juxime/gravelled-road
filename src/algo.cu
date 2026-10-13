@@ -1222,6 +1222,7 @@ struct TrainGraph {
     Prec mb_values;      // view: frozen rollout V (vf-clip)
     Prec mb_returns;     // view: aliases mb_gae_v after GAE (V+A)
     Prec mb_action_mask; // view (B, T, mask_size)
+    Prec mb_teacher_probs; // optional frozen, rollout-aligned legal-action targets
     Prec mb_imp;         // scratch
     Prec mb_gae_v;       // scratch: live V in, overwritten with returns
 };
@@ -1260,8 +1261,8 @@ __device__ __forceinline__ float safe_continuous_logstd(const precision_t* logst
 enum LossIdx {
     LOSS_PG = 0, LOSS_VF = 1, LOSS_ENT = 2, LOSS_TOTAL = 3,
     LOSS_OLD_APPROX_KL = 4, LOSS_APPROX_KL = 5, LOSS_CLIPFRAC = 6,
-    LOSS_IMP = 7,
-    LOSS_N = 8, NUM_LOSSES = 9,
+    LOSS_IMP = 7, LOSS_TEACHER_KL = 8,
+    LOSS_N = 9, NUM_LOSSES = 10,
 };
 
 constexpr int PPO_THREADS = 256;
@@ -1310,6 +1311,8 @@ struct PPOKernelArgs {
     int num_atns;
     float clip_coef, vf_clip_coef, vf_coef;
     const float* ent_coef;  // device ptr — host by-value bakes into CUDA graphs
+    const float* teacher_coef;
+    const precision_t* teacher_probs;
     const precision_t* observations; // rollout-aligned, after minibatch slicing
     int observation_stride;
     int T_seq, A_total, N;
@@ -1320,6 +1323,7 @@ struct PPOBufs {
     Float grad_logits, grad_values, grad_logstd;
     Float ppo_partials;
     float* ent_coef;     // device scalar (graphs cannot bake host by-value)
+    float* teacher_coef;
 };
 
 void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_total, bool is_continuous) {
@@ -1339,6 +1343,46 @@ void register_ppo_buffers(PPOBufs& bufs, Allocator* alloc, int N, int T, int A_t
     }
     alloc_register(alloc, &bufs.ppo_partials);
     cudaMalloc((void**)&bufs.ent_coef, sizeof(float));
+    cudaMalloc((void**)&bufs.teacher_coef, sizeof(float));
+}
+
+// One block per learner observation. Keep illegal moves exactly zero, then
+// renormalize the stored BF16 targets in the loss to avoid quantization drift.
+__global__ void teacher_probabilities(const precision_t* logits,
+        const precision_t* mask, precision_t* probabilities, int actions) {
+    int row = blockIdx.x, tid = threadIdx.x;
+    __shared__ float scratch[256];
+    float largest = -INFINITY;
+    for (int a = tid; a < actions; a += 256) if (to_float(mask[(long)row * actions + a]) > 0) {
+        float value = to_float(logits[(long)row * (actions + 1) + a]);
+        assert(isfinite(value));
+        largest = fmaxf(largest, value);
+    }
+    scratch[tid] = largest;
+    __syncthreads();
+    for (int s = 128; s; s >>= 1) {
+        if (tid < s) scratch[tid] = fmaxf(scratch[tid], scratch[tid + s]);
+        __syncthreads();
+    }
+    largest = scratch[0];
+    assert(isfinite(largest) && "Every teacher observation needs a legal action");
+    __syncthreads();
+    float sum = 0;
+    for (int a = tid; a < actions; a += 256) if (to_float(mask[(long)row * actions + a]) > 0)
+        sum += expf(to_float(logits[(long)row * (actions + 1) + a]) - largest);
+    scratch[tid] = sum;
+    __syncthreads();
+    for (int s = 128; s; s >>= 1) {
+        if (tid < s) scratch[tid] += scratch[tid + s];
+        __syncthreads();
+    }
+    sum = scratch[0];
+    for (int a = tid; a < actions; a += 256) {
+        long at = (long)row * actions + a;
+        float p = to_float(mask[at]) > 0
+            ? expf(to_float(logits[(long)row * (actions + 1) + a]) - largest) / sum : 0;
+        probabilities[at] = from_float(p);
+    }
 }
 
 // Discrete only. mask is always present (env mask or synthetic all-ones).
@@ -1532,6 +1576,8 @@ __global__ void ppo_loss_compute(
         float d_new_logp = d_ratio * ratio;
         float total_entropy = 0.0f;
         float uniform_log_count = 0.0f;
+        float teacher_kl = 0.0f;
+        float teacher_coef = a.teacher_probs ? *a.teacher_coef : 0.0f;
 
         if (a.is_continuous) {
             for (int h = 0; h < a.num_atns; ++h) {
@@ -1561,6 +1607,7 @@ __global__ void ppo_loss_compute(
                 int legal_count = 0;
                 for (int j = 0; j < A; ++j)
                     legal_count += to_float(a.action_mask[at_base + logits_offset + j]) > 0.0f;
+                assert(legal_count > 0 && "Learner action mask is empty; check rollout indexing");
                 uniform_log_count += logf((float)(legal_count > 0 ? legal_count : 1));
 #endif
 #ifdef PUFFER_NETHACK
@@ -1591,19 +1638,31 @@ __global__ void ppo_loss_compute(
 #else
                 float d_logp = d_new_logp;
 #endif
+                float teacher_mass = 0.0f;
+                if (a.teacher_probs) {
+                    for (int j = 0; j < A; ++j)
+                        if (to_float(a.action_mask[at_base + logits_offset + j]) > 0)
+                            teacher_mass += to_float(a.teacher_probs[at_base + logits_offset + j]);
+                    assert(isfinite(teacher_mass) && teacher_mass > 0);
+                }
                 for (int j = 0; j < A; ++j) {
                     float logp = a.grad_logits[at_base + logits_offset + j];
                     float p = __expf(logp);
                     a.grad_logits[at_base + logits_offset + j] =
                         ((j == act ? 1.0f : 0.0f) - p) * d_logp
                         + d_entropy_term * p * (-ent - logp);
+                    if (a.teacher_probs && to_float(a.action_mask[at_base + logits_offset + j]) > 0) {
+                        float q = to_float(a.teacher_probs[at_base + logits_offset + j]) / teacher_mass;
+                        if (q > 0) teacher_kl += q * (logf(q) - logp);
+                        a.grad_logits[at_base + logits_offset + j] += teacher_coef * inv_NT * (p - q);
+                    }
                 }
                 logits_offset += A;
             }
         }
 
         float thread_loss = (pg_loss + a.vf_coef * v_loss
-            + ent_coef * (uniform_log_count - total_entropy)) * inv_NT;
+            + ent_coef * (uniform_log_count - total_entropy) + teacher_coef * teacher_kl) * inv_NT;
 
         block_losses[LOSS_PG][tid] = pg_loss * inv_NT;
         block_losses[LOSS_VF][tid] = v_loss * inv_NT;
@@ -1614,6 +1673,7 @@ __global__ void ppo_loss_compute(
         block_losses[LOSS_CLIPFRAC][tid] =
             (fabsf(ratio - 1.0f) > a.clip_coef ? 1.0f : 0.0f) * inv_NT;
         block_losses[LOSS_IMP][tid] = ratio * inv_NT;
+        block_losses[LOSS_TEACHER_KL][tid] = teacher_kl * inv_NT;
     }
 
     block_reduce_sum(&block_losses[0][0], &ppo_partials[blockIdx.x * LOSS_N],
@@ -1671,6 +1731,8 @@ void ppo_loss_fwd_bwd(
         .clip_coef = clip_coef, .vf_clip_coef = vf_clip_coef,
         .vf_coef = vf_coef,
         .ent_coef = ent_coef,
+        .teacher_coef = bufs.teacher_coef,
+        .teacher_probs = graph.mb_teacher_probs.data,
         .observations = graph.mb_obs.data,
         .observation_stride = (int)graph.mb_obs.shape[2],
         .T_seq = T, .A_total = A_total, .N = N,
