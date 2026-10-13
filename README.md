@@ -116,11 +116,15 @@ python3 scripts/benchmark_darkchess_training.py --hero=p0004
 
 bash scripts/build_constellation.sh
 python3 scripts/constellation_darkchess.py
+# Refresh once, with a 30-minute browser reload interval:
+bash scripts/refresh_constellation.sh
 # Follow the current cycle as new heroes are promoted:
 python3 scripts/constellation_darkchess.py --watch 30
 ```
 
 [Open paragon Constellation](reports/darkchess_paragons_constellation.html). This is PufferLib's built-in viewer, exported into an offline HTML file with the current cycle's data. The perf/score axes show the **minimum score across all paragons**. Different opponent pools are kept in separate cycles. Standard PPO hyperparameters are selectable; the custom beta parameters are also present in the exported INI data. Browser assets and their provenance are cached under `.deps/constellation-web`; native rendering additionally needs Raylib and a display.
+
+The dashboard refresh is scheduled in user `somo`'s crontab on `g0381` at **minutes 00 and 30 of every hour**, independently of Slurm training restarts. It runs `scripts/refresh_constellation.sh`, follows the active search directory and subsequent promotions, and writes `reports/darkchess_paragons_constellation.html`. Refreshes share a lock, and each scheduled attempt has a five-minute timeout. Output is appended to `logs/constellation/refresh.log`; scheduling details are in `logs/constellation/schedule.json`. The cron entry is marked `darkchess-constellation-half-hour` for identification or removal with `crontab -e` on that host.
 
 GPU qualification checks finite-difference entropy gradients and changes to beta during CUDA graph replay on every requested device. It then launches one short trial per GPU at the **full production width and batch sizes**, verifying distinct GPU assignments, gamma fixed at 1, random initialization with no loaded checkpoint and identical initial hashes across GPUs, each trial's logged power-law coefficient, CUDA evaluation against every paragon on the same assigned device, and draining all active trials after the first target result. Random-start checks also reject zero extra decoder columns from a widened hero. Hero mode instead verifies exact expanded warm-start hashes. CPU/GPU parity tests cover recurrent logits and values across resets, mixed widths and depths, both observation formats, more than eight opponents, partial batches, balanced colors, real archived policies, and corrupt checkpoint rejection. CPU tests check both initialization modes and separate histories. Earlier game qualification also passed 18,000 differential plies and 200 games against MIT's downloaded official referee.
 

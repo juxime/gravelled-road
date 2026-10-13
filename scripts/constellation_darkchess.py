@@ -4,6 +4,7 @@ import argparse
 import base64
 import configparser
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import html
 import io
@@ -23,12 +24,29 @@ def encode(data):
 
 
 def generate(args):
+    lock_path = ROOT / "logs/constellation/refresh.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"viewer_status": "refresh_already_running"}), flush=True)
+            return
+        _generate(args)
+
+
+def _generate(args):
     logs = args.logs
     if logs is None:
         registry = ROOT / "logs/darkchess_paragons/registry.json"
         if registry.exists():
             state = json.loads(registry.read_text())
-            logs = registry.parent / "cycles" / cycle_name(state)
+            status_path = registry.with_name("status.json")
+            status = json.loads(status_path.read_text()) if status_path.exists() else {}
+            if status.get("cycle") == state["cycle"] and status.get("cycle_directory"):
+                logs = Path(status["cycle_directory"])
+            else:
+                logs = registry.parent / "cycles" / cycle_name(state, status.get("initialization", "random"))
         else:
             logs = ROOT / "logs/darkchess_selfplay" if (ROOT / "logs/darkchess_selfplay/league.json").exists() else ROOT / "logs/darkchess_continuous"
     cache_path = ROOT / "resources/constellation/experiments.ini"
@@ -84,7 +102,8 @@ def generate(args):
     wasm = (WEB / "game.wasm").read_bytes()
     resources = (WEB / "game.data").read_bytes()
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    refresh = f'<meta http-equiv="refresh" content="{args.watch}">' if args.watch else ""
+    refresh_seconds = args.browser_refresh or args.watch
+    refresh = f'<meta http-equiv="refresh" content="{refresh_seconds}">' if refresh_seconds else ""
     document = f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">{refresh}
 <title>Darkchess · Puffer Constellation</title>
@@ -124,7 +143,8 @@ function saveFileFromMEMFSToDisk(path,name){{const a=document.createElement('a')
     manifest = {"generated_at": now, "trials": len(scores), "best_score": max(scores), "metric_name": metric_name,
                 "cache_sha256": hashlib.sha256(cache_bytes).hexdigest(),
                 "viewer_assets": json.loads((WEB / "provenance.json").read_text()),
-                "perf_axis": score_key, "source_logs": str(logs.resolve())}
+                "perf_axis": score_key, "source_logs": str(logs.resolve()),
+                "browser_refresh_seconds": refresh_seconds}
     if pool is not None:
         manifest.update(league_id=pool["id"], hero_id=pool["hero_id"],
                         opponents=[x["paragon_id"] for x in pool["opponents"]])
@@ -133,7 +153,10 @@ function saveFileFromMEMFSToDisk(path,name){{const a=document.createElement('a')
         league = json.loads(league_record.read_text())
         manifest.update(league_id=league["id"], games_per_opponent=league["games_per_opponent"],
                         opponents=[x["run_id"] for x in league["anchors"]])
-    output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest_path = output.with_suffix(".json")
+    temporary = manifest_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(manifest, indent=2) + "\n")
+    temporary.replace(manifest_path)
     print(json.dumps({"viewer": str(output), "trials": len(scores), "best_score": max(scores)}), flush=True)
 
 
@@ -143,9 +166,13 @@ def main():
     parser.add_argument("--metric", choices=["selfplay/paragon_min_score", "selfplay/league_score", "selfplay/bot_ladder_perf"])
     parser.add_argument("--output", type=Path)
     parser.add_argument("--watch", type=int, default=0)
+    parser.add_argument("--browser-refresh", type=int, default=0,
+                        help="Reload the browser every N seconds, including when generating a single cron snapshot")
     args = parser.parse_args()
     if args.watch and args.watch < 10:
         parser.error("--watch must be zero or at least 10 seconds")
+    if args.browser_refresh and args.browser_refresh < 10:
+        parser.error("--browser-refresh must be zero or at least 10 seconds")
     try:
         while True:
             generate(args)
