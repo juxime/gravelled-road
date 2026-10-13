@@ -4,7 +4,7 @@ This is a Git-backed fork of [PufferAI/PufferLib](https://github.com/PufferAI/Pu
 
 The native C environment implements MIT fog-of-war chess, using PufferLib's CUDA PPO/MinGRU trainer and Protein hyperparameter tuner. The current run uses **iterative paragon cycles**:
 
-1. Start each trial from the latest hero's weights, with a fresh optimizer and recurrent memories. Train through self-play against the current policy and historical checkpoints from that trial, initially including the hero.
+1. Start each trial from the latest hero's weights, expanding narrow policies to width 512 while preserving their initial outputs. Use a fresh optimizer and recurrent memories. Train through self-play against the current policy and historical checkpoints from that trial, initially including the expanded hero.
 2. Evaluate the candidate against **every archived paragon**, including the latest hero: 256 games per opponent, split equally between colors. Protein maximizes the **minimum** opponent score.
 3. Once every tuning matchup scores at least **90%**, stop launching trials, finish all trials already in progress, and run a separate confirmation: **2,048 games per opponent**, balanced colors, with a fresh seed.
 4. If every confirmation matchup also reaches 90%, preserve the model as a new paragon, designate it as the hero, and start a fresh tuning cycle against the expanded archive. No paragon is removed.
@@ -25,9 +25,17 @@ beta(epoch) = beta0 / (1 + epoch)^beta_alpha
 
 An epoch is one PPO rollout/update, numbered from zero in each trial. The coefficient is a device scalar updated outside CUDA graph capture, and the PPO loss applies `beta * KL(policy || uniform_legal)`. It is neither sampled per game nor passed into the policy.
 
-The tuner searches **five parameters**: training budget (10–50 million agent steps), learning rate (`3e-5`–`0.003`), GAE lambda (`0.8`–`0.98`), `beta0` (`1e-4`–`0.1`, logarithmic), and `beta_alpha` (`0`–`1.5`). **Discount gamma is fixed at 1**, so terminal outcomes are not discounted with time. The initial defaults are `beta0=0.02`, `beta_alpha=0.5`. Width and layer count stay equal to the hero's architecture so its weights can initialize every trial; the initial hero has **four MinGRU layers of width 64**.
+The tuner searches **five parameters**: training budget (10–50 million agent steps), learning rate (`3e-5`–`0.003`), GAE lambda (`0.8`–`0.98`), `beta0` (`1e-4`–`0.1`, logarithmic), and `beta_alpha` (`0`–`1.5`). **Discount gamma is fixed at 1**, so terminal outcomes are not discounted with time. The initial defaults are `beta0=0.02`, `beta_alpha=0.5`. The training model now has **four MinGRU layers of width 512**, with **5,999,104 parameters**; the current archived hero retains its original width 64. A future hero already wider than 512 keeps its width.
 
-The fixed-discount search uses the `gamma1` profile and fresh Protein observations. Earlier runs that tuned gamma are preserved in their original `cycle_NNNN` directories; current runs use `cycle_NNNN_gamma1`. The hero, paragon archive, evaluation opponents, seeds, and 90% promotion rule remain the same. A native resume guard rejects old observations with another discount or an enabled gamma search.
+The current profile is `gamma1_h512_a8192_m32768`. Each GPU runs **8,192 agents** (4,096 boards), a rollout horizon of 64, and **32,768-sample PPO minibatches**. One rollout contains 524,288 agent steps. Historical checkpoints are saved every 12 updates, about 6.29 million agent steps, preserving roughly the old snapshot cadence despite the larger rollouts.
+
+[widen_darkchess_policy.py](scripts/widen_darkchess_policy.py) embeds the old encoder, all three projection blocks in every MinGRU layer, and the decoder into the wider network. New features have independent initialization; the old features initially ignore them and new decoder columns start at zero. This preserves the initial policy, value, and recurrent behavior up to floating-point rounding, while allowing the added connections to learn. Archived paragon weights remain unchanged.
+
+Every training shape has separate Protein observations. Earlier tuned-discount runs remain under `cycle_NNNN`, and the small-model fixed-discount runs remain under `cycle_NNNN_gamma1`. Current runs use `cycle_NNNN_gamma1_h512_a8192_m32768`. The hero, paragon archive, evaluation opponents, seeds, and 90% promotion rule remain the same. Native resume guards reject changes to architecture, batch sizes, rollout horizon, checkpoint cadence, or fixed discount.
+
+The [competition budget](https://www.mit.edu/~6.7980/fow/) publishes two physical CPU cores/four threads shared by the bots, 4 GiB per bot, 15 seconds for initialization, and a 180-second clock plus 2 seconds per move. On the test CPU, the portable width-512 policy averaged **3.50 ms per observation** with **24.0 MB of FP32 weights**. Width 1,024 also fit these limits, but its CPU opponent evaluation was about three times slower. These are local timing measurements, not an arena-host benchmark.
+
+On one H200 with eight CPU cores and a fixed 4.19-million-step benchmark, the original width-64/1,024-agent/4,096-minibatch setup delivered **133k training agent steps/s**. Width 512 with 8,192 agents and a 32,768 minibatch delivered **454k steps/s**, using about **26.2 GiB peak VRAM**. Doubling that minibatch gave only a small additional throughput gain, so the selected setup keeps more optimizer updates. Reports: [CPU inference](reports/darkchess_sizing_cpu.json) and [training, power, and memory](reports/darkchess_sizing_training.json). Match strength is still determined by the paragon evaluations.
 
 The new observation format has **899 floats**: 64 squares × 14 one-hot categories (empty, six own pieces, six opponent pieces, unknown), followed by normalized ply count, whether it is the player's turn, and a constant 1. Black's ranks are flipped into the player's perspective. The network is a linear encoder, stacked MinGRUs, and a linear head with **4,673 action logits plus a value**. Actions encode 64 source squares × 73 move types, plus a no-op used only by the inactive player. Legal masks exclude illegal moves and prevent the active player from passing. Both memories advance on every ply.
 
@@ -45,11 +53,11 @@ The first four paragons came from the earlier self-play sweep. Trial 234 passed 
 | p0003 | 19 | 64 × 2 | Initial opponent |
 | p0004 | 234 | 64 × 4 | First promoted hero |
 
-The current controller runs in Slurm job **61009** on `g0374`, using **six H200 GPUs, 48 CPUs, and 144 GiB host RAM**. The parallel sweep initially resumed 76 trials from worker step **57232.7**, which finished cleanly; the switch to fixed gamma starts fresh tuner observations under `gamma1`. Pending single-GPU continuation **60747** was cancelled after the six-GPU handoff. The containing compact-worker allocation remains intact. Read [parallel-launch.json](logs/darkchess_paragons/parallel-launch.json), [gamma1-transition.json](logs/darkchess_paragons/gamma1-transition.json), and [status.json](logs/darkchess_paragons/status.json) for the launch and current search; [worker-launch.json](logs/darkchess_paragons/worker-launch.json) preserves the earlier launch record.
+The current controller runs in Slurm job **61009** on `g0374`, using **six H200 GPUs, 48 CPUs, and 144 GiB host RAM**. The wider model and larger batches started after an orderly restart and GPU qualification. Earlier search histories remain saved separately: 211 tuned-discount trials and 185 small-model fixed-discount trials. Pending single-GPU continuation **60747** was cancelled after the six-GPU handoff. The containing compact-worker allocation remains intact; its idle GPU was used temporarily for the sizing benchmarks. Read [wide-transition.json](logs/darkchess_paragons/wide-transition.json) and [status.json](logs/darkchess_paragons/status.json) for the current search. Earlier launch records remain in [parallel-launch.json](logs/darkchess_paragons/parallel-launch.json), [gamma1-transition.json](logs/darkchess_paragons/gamma1-transition.json), and [worker-launch.json](logs/darkchess_paragons/worker-launch.json).
 
 Job 61009 uses six-hour allocations and automatically requeues, with no trial or cycle cap. The controller stops dispatching new trials about an hour before the allocation ends and lets all active trials finish. Queue delays may occur. Completed trials and promotions survive preemption; an interrupted trial's PPO optimizer is not restored.
 
-Current output is `logs/darkchess-paragons-61009.out`; batch allocations use `logs/darkchess-paragons-JOB.out`. The log includes one failed qualification attempt caused by an unsupported INI override, fixed before retry 1 passed and resumed training. Current trial logs are under `logs/darkchess_paragons/cycles/cycle_NNNN_gamma1/darkchess/`, weights under `checkpoints/darkchess_paragons/cycle_NNNN_gamma1/darkchess/`, and match details in each checkpoint directory's `paragon_eval.json`. Confirmation reports are stored separately in the cycle's `confirmations/` directory.
+Current output is `logs/darkchess-paragons-61009.out`; batch allocations use `logs/darkchess-paragons-JOB.out`. The log includes one failed qualification attempt caused by an unsupported INI override, fixed before retry 1 passed and resumed training. Current trial logs are under `logs/darkchess_paragons/cycles/cycle_NNNN_gamma1_h512_a8192_m32768/darkchess/`, with matching directories under `checkpoints/darkchess_paragons/`. Match details are in each checkpoint directory's `paragon_eval.json`. Confirmation reports are stored separately in the cycle's `confirmations/` directory.
 
 ```bash
 # Finish every active trial and stop future work:
@@ -68,8 +76,8 @@ bash scripts/build_darkchess.sh cpu
 
 # NCCL_HOME contains include/nccl.h and lib/libnccl.so.2.
 NCCL_HOME=/path/to/nccl \
-  DARKCHESS_TRAINER_OUT=build/puffer_darkchess_paragons_gamma1 \
-  DARKCHESS_CUDA_TEST_OUT=build/test_darkchess_paragons_gamma1_cuda \
+  DARKCHESS_TRAINER_OUT=build/puffer_darkchess_paragons_wide \
+  DARKCHESS_CUDA_TEST_OUT=build/test_darkchess_paragons_wide_cuda \
   bash scripts/build_darkchess.sh cuda
 
 python3 scripts/darkchess_paragons.py verify
@@ -91,10 +99,13 @@ The focused suite covers game rules and fog visibility, recurrent protocol behav
 ```bash
 # With requirements-test.txt installed in a Python environment:
 .venv/bin/python -m unittest tests.test_darkchess tests.test_darkchess_league \
-  tests.test_paragons tests.test_sweep_job -v
+  tests.test_paragons tests.test_widen_darkchess tests.test_sweep_job -v
 
 # Inside an allocated GPU job:
 python3 scripts/qualify_darkchess_paragons.py --gpus=6
+
+# On one otherwise idle allocated GPU, repeat the sizing comparison:
+python3 scripts/benchmark_darkchess_training.py --hero=p0004
 
 bash scripts/build_constellation.sh
 python3 scripts/constellation_darkchess.py
@@ -104,7 +115,7 @@ python3 scripts/constellation_darkchess.py --watch 30
 
 [Open paragon Constellation](reports/darkchess_paragons_constellation.html). This is PufferLib's built-in viewer, exported into an offline HTML file with the current cycle's data. The perf/score axes show the **minimum score across all paragons**. Different opponent pools are kept in separate cycles. Standard PPO hyperparameters are selectable; the custom beta parameters are also present in the exported INI data. Browser assets and their provenance are cached under `.deps/constellation-web`; native rendering additionally needs Raylib and a display.
 
-GPU qualification checks finite-difference entropy gradients and changes to beta during CUDA graph replay on every requested device. It then launches one short trial per GPU and verifies distinct GPU assignments, gamma fixed at 1 in every trial, exact warm-start checkpoint hashes, each trial's logged power-law coefficient, evaluation against every paragon, and draining all active trials after the first target result. The original single-GPU qualification passed 15 PPO updates and 80 neural-opponent games. Earlier game qualification also passed 18,000 differential plies and 200 games against MIT's downloaded official referee.
+GPU qualification checks finite-difference entropy gradients and changes to beta during CUDA graph replay on every requested device. It then launches one short trial per GPU at the **full production width and batch sizes**, verifying distinct GPU assignments, gamma fixed at 1, exact expanded warm-start checkpoint hashes, each trial's logged power-law coefficient, evaluation against every paragon, and draining all active trials after the first target result. CPU tests check the widening operation across recurrent sequences and terminal resets, including policy logits and values. Earlier game qualification also passed 18,000 differential plies and 200 games against MIT's downloaded official referee.
 
 **Arena submission**
 

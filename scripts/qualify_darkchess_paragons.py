@@ -9,7 +9,8 @@ from pathlib import Path
 import subprocess
 import time
 
-from darkchess_paragons import Cycle, ROOT, SEARCH_PROFILE, TRAINER_NAME
+from darkchess_paragons import (Cycle, ROOT, SEARCH_PROFILE, TRAINER_NAME,
+                               POLICY_HIDDEN, TOTAL_AGENTS, MINIBATCH_SIZE, HORIZON)
 from evaluate_darkchess_paragons import atomic_json, digest
 
 
@@ -24,7 +25,7 @@ def main():
     if len(devices) < args.gpus:
         raise ValueError("Fewer visible CUDA devices than requested qualification trials")
     for device in devices[:args.gpus]:
-        subprocess.run([str(ROOT / "build/test_darkchess_paragons_gamma1_cuda")], check=True,
+        subprocess.run([str(ROOT / "build/test_darkchess_paragons_wide_cuda")], check=True,
                        env=dict(os.environ, CUDA_VISIBLE_DEVICES=device))
     cycle = Cycle(gpus=args.gpus)
     state = cycle.load()
@@ -33,12 +34,13 @@ def main():
     weights = ROOT / "checkpoints/paragon_qualification" / tag
     (logs / "darkchess").mkdir(parents=True)
     sweep_args = cycle.arguments(state, 180)
+    steps = TOTAL_AGENTS * HORIZON * 3
     overrides = {
         "base.log_dir": logs, "base.checkpoint_dir": weights,
         "sweep.resume_dir": logs / "darkchess", "sweep.stop_score": 0,
-        "train.total_timesteps": 131072, "sweep.train.total_timesteps.min": 131072,
-        "sweep.train.total_timesteps.max": 262144, "vec.total_agents": 128,
-        "train.minibatch_size": 1024, "train.beta0": 0.08, "train.beta_alpha": 0.5,
+        "train.total_timesteps": steps, "sweep.train.total_timesteps.min": steps,
+        "sweep.train.total_timesteps.max": 2 * steps,
+        "train.beta0": 0.08, "train.beta_alpha": 0.5,
         "selfplay.eval_paragon_games": 16,
     }
     subprocess.run([str(ROOT / "build" / TRAINER_NAME), "sweep", *sweep_args,
@@ -54,6 +56,11 @@ def main():
             raise ValueError("Each independent trial must use one GPU")
         if config.getfloat("train", "gamma") != 1 or config.getint("sweep.train.gamma", "enabled") != 0:
             raise ValueError("Discount must remain fixed at one in every trial")
+        if (config.getint("vec", "total_agents") != TOTAL_AGENTS
+                or config.getint("train", "minibatch_size") != MINIBATCH_SIZE
+                or config.getint("train", "horizon") != HORIZON
+                or config.getint("policy", "hidden_size") < POLICY_HIDDEN):
+            raise ValueError("Qualification must exercise the full production training shape")
         run = weights / "darkchess" / config["base"]["run_id"]
         initial = run / "0000000000000000.bin"
         if digest(initial) != digest(config["base"]["load_model_path"]):
@@ -74,7 +81,8 @@ def main():
     if {trial["gpu_offset"] for trial in trials} != set(range(args.gpus)):
         raise ValueError("Parallel trials did not use disjoint GPUs")
     result = {"passed": True, "gpu_count": args.gpus, "trials": trials,
-              "search_profile": SEARCH_PROFILE, "fixed_parameters": {"gamma": 1},
+              "search_profile": SEARCH_PROFILE, "fixed_parameters": {"gamma": 1,
+                  "total_agents": TOTAL_AGENTS, "minibatch_size": MINIBATCH_SIZE, "horizon": HORIZON},
               "games": sum(trial["games"] for trial in trials), "paragons": len(state["paragons"]),
               "threshold_stopped_after_trials": len(trials), "checked_at_utc": time.time(),
               "job_id": os.environ.get("SLURM_JOB_ID"), "step_id": os.environ.get("SLURM_STEP_ID")}

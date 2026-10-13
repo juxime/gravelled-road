@@ -21,6 +21,9 @@ from convert_darkchess_policy import convert, fp32
 
 class ParagonTests(unittest.TestCase):
     def setUp(self):
+        small_policy = patch.object(cycles, "POLICY_HIDDEN", 8)
+        small_policy.start()
+        self.addCleanup(small_policy.stop)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -100,6 +103,22 @@ class ParagonTests(unittest.TestCase):
         self.assertIn(f"--sweep.resume_dir={directory / 'darkchess'}", self.cycle.arguments(state, 60))
         self.assertEqual((legacy / "sweep_old.ini").read_text(), "historical tuned-discount observation\n")
         self.assertEqual(list((directory / "darkchess").glob("*.ini")), [])
+
+    def test_controller_expands_training_policy_and_preserves_archived_hero(self):
+        state = self.state()
+        hero = state["paragons"][-1]
+        old_hash = matches.digest(hero["weights"])
+        with patch.object(cycles, "POLICY_HIDDEN", 32):
+            args = dict(arg[2:].split("=", 1) for arg in self.cycle.arguments(state, 60))
+        self.assertEqual(args["policy.hidden_size"], "32")
+        self.assertEqual(args["vec.total_agents"], "8192")
+        self.assertEqual(args["train.minibatch_size"], "32768")
+        self.assertEqual(args["base.checkpoint_interval"], "12")
+        self.assertEqual(Path(args["base.load_model_path"]).stat().st_size,
+                         4 * (32 * (899 + 4674) + 3 * 32 * 32))
+        self.assertEqual(matches.digest(hero["weights"]), old_hash)
+        self.assertEqual(self.cycle.load()["hero_id"], hero["paragon_id"])
+        self.assertEqual(len(self.cycle.load()["paragons"]), 4)
 
     def test_missing_paragon_cannot_qualify(self):
         state, row = self.state(), self.model(10)
@@ -202,7 +221,9 @@ class ParagonTests(unittest.TestCase):
         status = json.loads((self.cycle.directory / "status.json").read_text())
         self.assertEqual(status["parallel_trials"], 6)
         self.assertEqual(status["gpu_count"], 6)
-        self.assertEqual(status["fixed_parameters"], {"gamma": 1})
+        self.assertEqual(status["fixed_parameters"]["gamma"], 1)
+        self.assertEqual(status["fixed_parameters"]["total_agents"], 8192)
+        self.assertEqual(status["fixed_parameters"]["minibatch_size"], 32768)
 
     def test_native_resume_rejects_changed_pool_parent_or_encoding(self):
         source = self.root / "resume.c"
@@ -238,7 +259,11 @@ class ParagonTests(unittest.TestCase):
         for section, key, value in [("selfplay", "eval_paragon_id", "2"*64),
                                     ("base", "load_model_path", "/tmp/other.bin"),
                                     ("base", "observation_size", "901"),
-                                    ("train", "entropy_schedule", "constant")]:
+                                    ("train", "entropy_schedule", "constant"),
+                                    ("vec", "total_agents", "1024"),
+                                    ("train", "minibatch_size", "4096"),
+                                    ("train", "horizon", "128"),
+                                    ("base", "checkpoint_interval", "100")]:
             changed = configparser.ConfigParser(interpolation=None);changed.read(old)
             changed[section][key] = value
             with current.open("w") as stream: changed.write(stream)

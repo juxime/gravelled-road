@@ -16,18 +16,24 @@ import time
 
 from convert_darkchess_policy import convert
 from evaluate_darkchess_paragons import atomic_json, digest, evaluate, make_manifest, validate_manifest
+from widen_darkchess_policy import widen
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "logs/darkchess_paragons"
 ARCHIVE = ROOT / "paragons/darkchess"
 METRIC = "selfplay/paragon_min_score"
-SEARCH_PROFILE = "gamma1"
-TRAINER_NAME = "puffer_darkchess_paragons_gamma1"
+POLICY_HIDDEN = 512
+TOTAL_AGENTS = 8192
+MINIBATCH_SIZE = 32768
+HORIZON = 64
+CHECKPOINT_INTERVAL = max(1, 6553600 // (TOTAL_AGENTS * HORIZON))
+SEARCH_PROFILE = "gamma1_h512_a8192_m32768"
+TRAINER_NAME = "puffer_darkchess_paragons_wide"
 
 
 def cycle_name(state):
-    # A fixed discount is a different search from the historical gamma sweep.
-    # Retain both sets of results without importing incompatible observations.
+    # Keep different training shapes in separate searches. All historical
+    # results and immutable opponent archives remain available.
     return f'cycle_{state["cycle"]:04d}_{SEARCH_PROFILE}'
 
 
@@ -219,6 +225,11 @@ class Cycle:
         initial = Path(hero["weights"]).with_name("training_format2.bin")
         conversion = convert(hero["weights"], initial, hero["hidden"], hero["layers"])
         atomic_json(initial.with_suffix(".json"), conversion)
+        hidden = max(POLICY_HIDDEN, hero["hidden"])
+        if hidden > hero["hidden"]:
+            expanded = initial.with_name(f"training_format2_h{hidden}.bin")
+            widen(initial, expanded, hero["hidden"], hero["layers"], hidden)
+            initial = expanded
         config = configparser.ConfigParser(interpolation=None)
         config.read(hero["config"])
         legacy = hero["observation_size"] == 901
@@ -226,7 +237,10 @@ class Cycle:
         values = {
             "base.observation_size": 899, "base.load_model_path": initial,
             "base.log_dir": directory, "base.checkpoint_dir": ROOT / "checkpoints/darkchess_paragons" / directory.name,
-            "policy.hidden_size": hero["hidden"], "policy.num_layers": hero["layers"],
+            "base.checkpoint_interval": CHECKPOINT_INTERVAL,
+            "policy.hidden_size": hidden, "policy.num_layers": hero["layers"],
+            "vec.total_agents": TOTAL_AGENTS, "train.minibatch_size": MINIBATCH_SIZE,
+            "train.horizon": HORIZON,
             "sweep.policy.hidden_size.enabled": 0, "sweep.policy.num_layers.enabled": 0,
             "train.learning_rate": min(0.003, max(0.00003, lr)),
             "sweep.train.learning_rate.min": 0.00003, "sweep.train.learning_rate.max": 0.003,
@@ -270,6 +284,7 @@ class Cycle:
 
     def status(self, state, phase, **extra):
         directory, _, manifest = self.manifest(state)
+        hero = next(p for p in state["paragons"] if p["paragon_id"] == state["hero_id"])
         atomic_json(self.directory / "status.json", {
             "status": phase, "checked_at_utc": now(), "cycle": state["cycle"],
             "hero_id": state["hero_id"], "paragons": len(state["paragons"]),
@@ -278,7 +293,11 @@ class Cycle:
             "job_id": os.environ.get("SLURM_JOB_ID"), "step_id": os.environ.get("SLURM_STEP_ID"),
             "entropy_schedule": state["entropy_schedule"], "gpu_count": self.gpus,
             "parallel_trials": self.gpus, "controller_pid": os.getpid(),
-            "search_profile": SEARCH_PROFILE, "fixed_parameters": {"gamma": 1},
+            "search_profile": SEARCH_PROFILE,
+            "fixed_parameters": {"gamma": 1, "hidden_size": max(POLICY_HIDDEN, hero["hidden"]),
+                "num_layers": hero["layers"], "total_agents": TOTAL_AGENTS,
+                "minibatch_size": MINIBATCH_SIZE, "horizon": HORIZON,
+                "checkpoint_interval": CHECKPOINT_INTERVAL},
             "stop_gracefully": "touch " + str(self.directory / "STOP"), **extra})
 
     def run(self, max_seconds):
