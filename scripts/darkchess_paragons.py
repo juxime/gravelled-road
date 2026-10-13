@@ -2,6 +2,7 @@
 """Persistent self-play tuning cycles with an append-only paragon archive."""
 import argparse
 import configparser
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -17,6 +18,7 @@ import time
 from convert_darkchess_policy import convert
 from evaluate_darkchess_paragons import atomic_json, digest, evaluate_gpu, make_manifest, validate_manifest
 from widen_darkchess_policy import widen
+from promotion_confidence import confirmation_confidence
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / "logs/darkchess_paragons"
@@ -31,9 +33,9 @@ TOTAL_AGENTS = 8192
 MINIBATCH_SIZE = 32768
 HORIZON = 64
 CHECKPOINT_INTERVAL = max(1, 6553600 // (TOTAL_AGENTS * HORIZON))
-BASE_SEARCH_PROFILE = "gamma1_h512_a8192_m32768_mask64"
-TRAINER_NAME = "puffer_darkchess_paragons_teacher"
-CUDA_TEST_NAME = "test_darkchess_paragons_teacher_cuda"
+BASE_SEARCH_PROFILE = "gamma1_h512_a8192_m32768_mask64_long_ply10000"
+TRAINER_NAME = "puffer_darkchess_paragons_long"
+CUDA_TEST_NAME = "test_darkchess_paragons_long_cuda"
 
 
 def search_profile(initialization=INITIALIZATION, teacher=TEACHER):
@@ -46,6 +48,17 @@ def search_profile(initialization=INITIALIZATION, teacher=TEACHER):
 
 
 SEARCH_PROFILE = search_profile()
+
+
+@contextmanager
+def blocked_sweep_signals():
+    # Child inherits blocked USR1 until its native handler is installed. The
+    # parent restores its mask only after registering the child with handlers.
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 def cycle_name(state, initialization=INITIALIZATION, teacher=TEACHER):
@@ -94,16 +107,20 @@ def freeze_copy(source, target):
 
 class Cycle:
     def __init__(self, state=STATE, archive=ARCHIVE, evaluator=evaluate_gpu, gpus=1,
-                 initialization=INITIALIZATION, teacher=TEACHER):
+                 initialization=INITIALIZATION, teacher=TEACHER, drain_file=None):
         if not isinstance(gpus, int) or gpus < 1:
             raise ValueError("GPU count must be a positive integer")
         self.gpus = gpus
         search_profile(initialization, teacher)
         self.initialization = initialization
         self.teacher = teacher
+        self.drain_file = Path(drain_file).resolve() if drain_file else None
         self.directory, self.archive, self.evaluate = Path(state).resolve(), Path(archive).resolve(), evaluator
         self.registry = self.directory / "registry.json"
         self.directory.mkdir(parents=True, exist_ok=True)
+
+    def stop_requested(self):
+        return (self.directory / "STOP").exists() or (self.drain_file is not None and self.drain_file.exists())
 
     def load(self):
         state = json.loads(self.registry.read_text())
@@ -193,7 +210,8 @@ class Cycle:
         passed = self.promote(row, state, manifest, report, report_path)
         atomic_json(report_path.with_suffix(".decision.json"), {
             "passed": passed, "threshold": state["threshold"], "minimum_score": report["minimum_score"],
-            "league_id": manifest["id"], "candidate_sha256": key, "decided_at_utc": now()})
+            "league_id": manifest["id"], "candidate_sha256": key, "decided_at_utc": now(),
+            "confidence": confirmation_confidence(report, state["threshold"])})
         print(json.dumps({"confirmation": row["run_id"], "passed": passed,
                           "minimum": report["minimum_score"], "mean": report["mean_score"],
                           "hero": report["hero_score"], "opponents": len(report["opponents"])}), flush=True)
@@ -222,7 +240,8 @@ class Cycle:
             scores.append(score)
         if abs(report["minimum_score"] - min(scores)) > 1e-10 or abs(report["mean_score"] - sum(scores) / len(scores)) > 1e-10:
             raise ValueError("Confirmation summary does not match the individual opponents")
-        if min(scores) < state["threshold"]:
+        confidence = confirmation_confidence(report, state["threshold"])
+        if not confidence["passed"]:
             return False
         current = self.load()
         if current["cycle"] != state["cycle"] or current["hero_id"] != state["hero_id"]:
@@ -235,6 +254,7 @@ class Cycle:
             "run_id": row["run_id"], "previous_hero_id": state["hero_id"], "minimum_score": min(scores),
             "mean_score": sum(scores) / len(scores), "opponents": len(scores),
             "confirmation": str(Path(report_path).resolve()), "threshold": state["threshold"], "at_utc": now()})
+        state["promotions"][-1]["confidence"] = confidence
         state["hero_id"] = paragon["paragon_id"]
         state["cycle"] += 1
         atomic_json(self.registry, state)
@@ -268,7 +288,7 @@ class Cycle:
             "train.horizon": HORIZON,
             "sweep.policy.hidden_size.enabled": 0, "sweep.policy.num_layers.enabled": 0,
             "train.learning_rate": min(0.003, max(0.00003, lr)),
-            "sweep.train.learning_rate.min": 0.00003, "sweep.train.learning_rate.max": 0.003,
+            "sweep.train.learning_rate.min": 0.00003, "sweep.train.learning_rate.max": 0.03,
             "train.gamma": 1, "sweep.train.gamma.enabled": 0,
             "train.gae_lambda": config.getfloat("train", "gae_lambda", fallback=0.95),
             "train.entropy_schedule": "power_law", "train.ent_coef": 0, "train.anneal_ent_coef": 0,
@@ -278,6 +298,7 @@ class Cycle:
             "sweep.stop_score": state["threshold"], "sweep.resume_dir": directory / "darkchess",
             "sweep.resume_metric": METRIC, "sweep.max_seconds": max(1, int(remaining)),
             "sweep.stop_file": self.directory / "STOP", "selfplay.enabled": 1,
+            "sweep.drain_file": self.drain_file or "None",
             "selfplay.eval_bot_games": 0, "selfplay.eval_games": 0, "selfplay.eval_league_games": 0,
             "selfplay.eval_paragon_games": state["games_per_opponent"],
             "selfplay.eval_paragon_seed": (state["seed"] + state["cycle"] * 1009) % (2**31 - 808),
@@ -287,7 +308,7 @@ class Cycle:
             "teacher.enabled": int(self.teacher == "hero"),
             "teacher.model_path": "None", "teacher.weights_sha256": "None",
             "teacher.hidden_size": hero["hidden"], "teacher.num_layers": hero["layers"],
-            "train.teacher_coef0": 1, "train.teacher_alpha": 0.5,
+            "train.teacher_coef0": 0.1, "train.teacher_alpha": 0.5,
             "sweep.train.teacher_coef0.enabled": int(self.teacher == "hero"),
             "sweep.train.teacher_alpha.enabled": int(self.teacher == "hero"),
         }
@@ -315,6 +336,7 @@ class Cycle:
                 row = candidate(path)
                 decision = directory / "confirmations" / (row["weights_sha256"] + ".decision.json")
                 if not decision.exists():
+                    row["minimum_score"] = score
                     rows.append((score, row))
         return [row for _, row in sorted(rows, key=lambda x: x[0], reverse=True)]
 
@@ -335,6 +357,7 @@ class Cycle:
             "teacher_loss": "KL(teacher || student) over legal moves" if self.teacher == "hero" else None,
             "teacher_schedule": "teacher_coef0 / (1 + epoch)^teacher_alpha",
             "rollout_layout_version": 2,
+            "promotion_gate": "95% simultaneous lower confidence bound on win probability >= threshold",
             "evaluation_backend": "cuda_fp32",
             "fixed_parameters": {"gamma": 1,
                 "hidden_size": POLICY_HIDDEN if self.initialization == "random" else max(POLICY_HIDDEN, hero["hidden"]),
@@ -364,7 +387,7 @@ class Cycle:
         signal.signal(signal.SIGUSR1, drain)
         signal.signal(signal.SIGTERM, cancel)
         signal.signal(signal.SIGINT, cancel)
-        while not draining and not (self.directory / "STOP").exists() and time.monotonic() < deadline:
+        while not draining and not self.stop_requested() and time.monotonic() < deadline:
             state = self.load()
             for row in self.candidates(state):
                 self.status(state, "confirming", candidate=row["run_id"])
@@ -373,13 +396,18 @@ class Cycle:
                 if draining:
                     break
             state = self.load()
-            if draining or (self.directory / "STOP").exists() or time.monotonic() >= deadline:
+            if draining or self.stop_requested() or time.monotonic() >= deadline:
                 break
             args = self.arguments(state, deadline - time.monotonic())
             self.status(state, "training")
             print(f'paragons cycle={state["cycle"]} count={len(state["paragons"])} hero={state["hero_id"]} threshold={state["threshold"]} parallel_trials={self.gpus}', flush=True)
-            child = subprocess.Popen([str(ROOT / "build" / TRAINER_NAME), "sweep", *args],
-                                     cwd=ROOT, start_new_session=True)
+            with blocked_sweep_signals():
+                if draining:
+                    break
+                child = subprocess.Popen([str(ROOT / "build" / TRAINER_NAME), "sweep", *args],
+                                         cwd=ROOT, start_new_session=True)
+            if draining and child.poll() is None:
+                child.send_signal(signal.SIGUSR1)
             code = child.wait()
             child = None
             if cancelled:
@@ -388,6 +416,105 @@ class Cycle:
             if code:
                 self.status(state, "failed", exit_code=code)
                 return code if code > 0 else 128 - code
+        self.status(self.load(), "stopped" if (self.directory / "STOP").exists() else "allocation_finished")
+        return 143 if cancelled else 0
+
+
+class PairedCycle(Cycle):
+    """One archive owner, two independent Protein searches on disjoint GPUs."""
+    def __init__(self, *args, **kwargs):
+        kwargs["teacher"] = "hero"
+        super().__init__(*args, **kwargs)
+        if self.gpus < 2 or self.gpus % 2:
+            raise ValueError("A paired search needs an even GPU count of at least two")
+        self.arms = [Cycle(self.directory, self.archive, self.evaluate,
+                           gpus=self.gpus // 2, initialization=self.initialization, teacher=teacher,
+                           drain_file=self.drain_file)
+                     for teacher in ("hero", "none")]
+
+    def status(self, state, phase, **extra):
+        super().status(state, phase, experiment="paired", arms=[{
+            "teacher": arm.teacher, "gpu_count": arm.gpus,
+            "device_indices": list(range(i * arm.gpus, (i + 1) * arm.gpus)),
+            "cycle_directory": str(arm.manifest(state)[0]),
+        } for i, arm in enumerate(self.arms)], **extra)
+
+    def run(self, max_seconds):
+        deadline = time.monotonic() + max_seconds
+        devices = os.environ.get("CUDA_VISIBLE_DEVICES", ",".join(map(str, range(self.gpus)))).split(",")
+        if len(devices) < self.gpus:
+            raise ValueError("Not enough visible GPUs for both search arms")
+        children = {}
+        draining = cancelled = False
+
+        def signal_children(signum):
+            for child in list(children.values()):
+                if child.poll() is None:
+                    try:
+                        if signum == signal.SIGTERM:
+                            os.killpg(child.pid, signum)
+                        else:
+                            child.send_signal(signum)
+                    except ProcessLookupError:
+                        pass
+
+        def drain(signum, frame):
+            nonlocal draining
+            draining = True
+            signal_children(signal.SIGUSR1)
+
+        def cancel(signum, frame):
+            nonlocal draining, cancelled
+            draining = cancelled = True
+            signal_children(signal.SIGTERM)
+
+        signal.signal(signal.SIGUSR1, drain)
+        signal.signal(signal.SIGTERM, cancel)
+        signal.signal(signal.SIGINT, cancel)
+        while not draining and not self.stop_requested() and time.monotonic() < deadline:
+            state = self.load()
+            candidates = [(row["minimum_score"], arm, row)
+                          for arm in self.arms for row in arm.candidates(state)]
+            for _, arm, row in sorted(candidates, key=lambda item: item[0], reverse=True):
+                self.status(state, "confirming", candidate=row["run_id"], candidate_teacher=arm.teacher)
+                if arm.confirm(row, state) or draining:
+                    break
+            state = self.load()
+            if draining or self.stop_requested() or time.monotonic() >= deadline:
+                break
+            children = {}
+            self.status(state, "training")
+            for i, arm in enumerate(self.arms):
+                args = arm.arguments(state, deadline - time.monotonic())
+                visible = devices[i * arm.gpus:(i + 1) * arm.gpus]
+                print(f'paired teacher={arm.teacher} devices={visible} cycle={state["cycle"]}', flush=True)
+                with blocked_sweep_signals():
+                    if draining:
+                        break
+                    children[arm.teacher] = subprocess.Popen(
+                        [str(ROOT / "build" / TRAINER_NAME), "sweep", *args], cwd=ROOT,
+                        env=dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(visible)), start_new_session=True)
+                if draining:
+                    signal_children(signal.SIGUSR1)
+            finishing = False
+            while any(child.poll() is None for child in children.values()):
+                if not draining and (self.stop_requested() or time.monotonic() >= deadline):
+                    drain(None, None)
+                # A threshold or segment boundary in either arm drains both.
+                # Archive promotion happens only after all six trials finish.
+                if not finishing and any(child.poll() is not None for child in children.values()):
+                    signal_children(signal.SIGUSR1)
+                    finishing = True
+                time.sleep(0.2)
+            codes = [child.wait() for child in children.values()]
+            children = {}
+            if cancelled:
+                self.status(state, "cancelled")
+                return 143
+            failures = [code for code in codes if code]
+            if failures:
+                self.status(state, "failed", exit_codes=codes)
+                return failures[0] if failures[0] > 0 else 128 - failures[0]
         self.status(self.load(), "stopped" if (self.directory / "STOP").exists() else "allocation_finished")
         return 143 if cancelled else 0
 
@@ -401,18 +528,21 @@ def main():
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--threshold", type=float, default=0.9)
     parser.add_argument("--max-seconds", type=int, default=18000)
+    parser.add_argument("--drain-file", type=Path, help="Persistent allocation-specific request to finish active trials")
     parser.add_argument("--gpus", type=int, default=1,
                         help="Concurrent one-GPU Protein trials sharing this cycle's search history")
     parser.add_argument("--initialization", choices=["random", "hero"], default=INITIALIZATION,
                         help="Random weights (default) or the converted/widened archived hero; histories are separate")
-    parser.add_argument("--teacher", choices=["hero", "none"], default=TEACHER,
-                        help="Frozen hero KL regularizer (default), or an independently logged ablation")
+    parser.add_argument("--teacher", choices=["hero", "none", "paired"], default=TEACHER,
+                        help="Frozen hero, no teacher, or simultaneous equal-size independent searches")
     args = parser.parse_args()
     if args.max_seconds < 1:
         parser.error("--max-seconds must be positive")
     if args.gpus < 1:
         parser.error("--gpus must be positive")
-    cycle = Cycle(args.state, args.archive, gpus=args.gpus, initialization=args.initialization, teacher=args.teacher)
+    cls = PairedCycle if args.teacher == "paired" else Cycle
+    cycle = cls(args.state, args.archive, gpus=args.gpus, initialization=args.initialization,
+                teacher=args.teacher, drain_file=args.drain_file)
     if args.mode == "verify":
         state = cycle.load()
         print(json.dumps({"cycle": state["cycle"], "paragons": len(state["paragons"]), "hero_id": state["hero_id"]}))

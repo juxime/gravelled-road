@@ -544,6 +544,7 @@ typedef struct PuffeRL {
     int num_policies;
     Policy teacher;          // separate frozen policy, never an optimizer target
     uint64_t teacher_initial_hash;
+    long optimizer_updates;
     Weights actor_weights; // async rollout snapshot of policies[0]; unused when async=0
     Activations train_activs;
     Allocator weight_alloc;      // async actor weights
@@ -1699,6 +1700,7 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
         pufferl->profile.accum[PROF_TRAIN_MODEL] +=
             (float)(h[TE_E] - h[TE_MID]) * 1e-6f;
     }
+    pufferl->optimizer_updates += total_minibatches;
     pufferl->epoch += 1;
 }
 
@@ -2740,6 +2742,16 @@ extern char** environ;
 
 static volatile sig_atomic_t sweep_stop_requested = 0;
 static void sweep_request_stop(int) { sweep_stop_requested = 1; }
+static void sweep_install_stop_handler(struct sigaction* old_action) {
+    struct sigaction stop_action = {};
+    stop_action.sa_handler = sweep_request_stop;
+    sigemptyset(&stop_action.sa_mask);
+    assert(sigaction(SIGUSR1, &stop_action, old_action) == 0);
+    sigset_t drain_mask;
+    sigemptyset(&drain_mask);
+    sigaddset(&drain_mask, SIGUSR1);
+    assert(sigprocmask(SIG_UNBLOCK, &drain_mask, NULL) == 0);
+}
 
 typedef struct {
     long run;
@@ -2753,6 +2765,16 @@ typedef struct {
 } SweepJob;
 
 void run_sweep(Ini* ini, const char* exe_path) {
+    // The controller launches us with USR1 blocked. Install before CUDA setup
+    // or history replay, then deliver any pending drain without clearing it.
+    struct sigaction old_action = {};
+    sweep_install_stop_handler(&old_action);
+    const char* drain_file = puf_ini_get_str(ini, "sweep", "drain_file");
+    if (sweep_stop_requested || (strcmp(drain_file, "None") && access(drain_file, F_OK) == 0)) {
+        printf("sweep drained before initialization\n");
+        sigaction(SIGUSR1, &old_action, NULL);
+        return;
+    }
     // Build SweepSpace + param map from [sweep.<section>.<key>] sections.
     const char* goal = puf_ini_get_str(ini, "sweep", "goal");
     assert((strcmp(goal, "maximize") == 0 || strcmp(goal, "minimize") == 0)
@@ -2940,17 +2962,13 @@ void run_sweep(Ini* ini, const char* exe_path) {
     double stop_score = puf_ini_get(ini, "sweep", "stop_score");
     const char* stop_file = puf_ini_get_str(ini, "sweep", "stop_file");
     assert(max_seconds >= 0 && isfinite(stop_score));
-    sweep_stop_requested = 0;
-    struct sigaction stop_action = {}, old_action = {};
-    stop_action.sa_handler = sweep_request_stop;
-    sigemptyset(&stop_action.sa_mask);
-    assert(sigaction(SIGUSR1, &stop_action, &old_action) == 0);
     // Free-list: slot i owns GPUs [i*train_gpus, (i+1)*train_gpus). Refill as
     // soon as any trial exits (waitpid -1), so finished GPUs are never idle
     // while more runs remain.
     while ((!sweep_stop_requested && (!max_runs || completed < max_runs)) || active > 0) {
         if ((max_seconds > 0 && wall_clock() - start_time >= max_seconds)
-                || (strcmp(stop_file, "None") && access(stop_file, F_OK) == 0))
+                || (strcmp(stop_file, "None") && access(stop_file, F_OK) == 0)
+                || (strcmp(drain_file, "None") && access(drain_file, F_OK) == 0))
             sweep_stop_requested = 1;
         for (int i = 0; i < parallel; i++) {
             if (jobs[i].pid || sweep_stop_requested || (max_runs && completed + active >= max_runs)) {
@@ -3432,6 +3450,9 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         dict_set(&new_log, "agent_steps", (double)global_step * pufferl->hypers.world_size);
         dict_set(&new_log, "uptime", now - pufferl->start_time);
         dict_set(&new_log, "epoch", (double)pufferl->epoch);
+        dict_set(&new_log, "train/optimizer_updates", (double)pufferl->optimizer_updates);
+        dict_set(&new_log, "train/optimizer_updates_per_second",
+            pufferl->optimizer_updates / fmax(now - pufferl->start_time, 1e-9));
         if (pufferl->hypers.power_law_entropy) {
             dict_set(&new_log, "train/entropy_beta", puf_power_law_beta(
                 pufferl->hypers.beta0, pufferl->hypers.beta_alpha, pufferl->epoch - 1));
@@ -3487,8 +3508,14 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             dict_clear(&last_log);
             dict_copy(&last_log, &new_log);
         } else {
-            dict_set(&last_log, "uptime", result.cost);
-            dict_set(&last_log, "agent_steps", result.steps);
+            // Keep the last completed-episode statistics, but always retain
+            // current optimizer counters, schedules and losses. A final rollout
+            // without a finished game must not make those diagnostics stale.
+            for (int i = 0; i < new_log.size; i++) {
+                DictItem* item = &new_log.items[i];
+                if (strncmp(item->key, "env/", 4))
+                    dict_set(&last_log, item->key, item->value);
+            }
         }
         // Wait until the objective appears; do not treat negative values as missing.
         if (episodes && dict_find(&new_log, target_key)) {
@@ -3863,8 +3890,17 @@ int main(int argc, char** argv) {
         exit(1);
     }
     const char* mode = argv[1];
+    if (strcmp(mode, "sweep") == 0) {
+        struct sigaction old_action = {};
+        sweep_install_stop_handler(&old_action);
+        if (sweep_stop_requested) {
+            puts("sweep drained before initialization");
+            return 0;
+        }
+    }
     // Train forks DP workers; CUDA before that fork SIGSEGVs the children.
-    if (strcmp(mode, "train") != 0) {
+    // Sweep initializes CUDA only after checking its persistent drain request.
+    if (strcmp(mode, "train") != 0 && strcmp(mode, "sweep") != 0) {
         int total_gpus = 0;
         assert(cudaGetDeviceCount(&total_gpus) == cudaSuccess && total_gpus >= 1
             && "no CUDA devices available");
@@ -3887,11 +3923,6 @@ int main(int argc, char** argv) {
     }
     Ini ini = {0};
     puf_ini_load_env(&ini, PUFFER_ENV_NAME, ini_argc, ini_argv);
-#ifdef PUF_ENT_COEF_OBS_INDEX
-    assert(puf_ini_get(&ini, "train", "ent_coef") == 0
-        && puf_ini_get(&ini, "train", "anneal_ent_coef") == 0
-        && "This environment uses per-episode entropy coefficients; set global entropy/annealing to zero");
-#endif
     if (model) {
         puf_ini_put(&ini, "base.load_model_path", model);
     }

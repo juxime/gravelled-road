@@ -32,7 +32,17 @@ def generate(args):
         except BlockingIOError:
             print(json.dumps({"viewer_status": "refresh_already_running"}), flush=True)
             return
-        _generate(args)
+        status_path = ROOT / "logs/darkchess_paragons/status.json"
+        status = json.loads(status_path.read_text()) if status_path.exists() else {}
+        if getattr(args, "all_arms", False) and args.logs is None and status.get("arms"):
+            for arm in status["arms"]:
+                options = argparse.Namespace(**vars(args))
+                options.logs = Path(arm["cycle_directory"])
+                name = "darkchess_paragons" if arm["teacher"] == "hero" else "darkchess_baseline"
+                options.output = ROOT / "reports" / (name + "_constellation.html")
+                _generate(options)
+        else:
+            _generate(args)
 
 
 def _generate(args):
@@ -166,6 +176,7 @@ def main():
     parser.add_argument("--logs", type=Path, help="Default: the current paragon cycle, following promotions in watch mode")
     parser.add_argument("--metric", choices=["selfplay/paragon_min_score", "selfplay/league_score", "selfplay/bot_ladder_perf"])
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--all-arms", action="store_true", help="Refresh both independent search dashboards")
     parser.add_argument("--watch", type=int, default=0)
     parser.add_argument("--browser-refresh", type=int, default=0,
                         help="Reload the browser every N seconds, including when generating a single cron snapshot")

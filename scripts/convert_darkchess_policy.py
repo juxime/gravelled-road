@@ -4,8 +4,10 @@ import argparse
 from array import array
 import hashlib
 import math
+import os
 from pathlib import Path
 import struct
+import tempfile
 
 
 def fp32(value):
@@ -39,10 +41,23 @@ def convert(source, output, hidden, layers, coefficient=0.001):
     if output.exists() and output.read_bytes() != data:
         raise ValueError("Refusing to replace a different converted checkpoint")
     if not output.exists():
-        temporary = output.with_suffix(".tmp")
-        temporary.write_bytes(data)
-        temporary.replace(output)
-        output.chmod(0o444)
+        # Publish without replacing an existing archive entry. Concurrent
+        # conversions may have identical output, but must not share a temp file.
+        fd, name = tempfile.mkstemp(prefix=output.name + ".tmp.", dir=output.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.chmod(0o444)
+            try:
+                os.link(temporary, output)
+            except FileExistsError:
+                if output.read_bytes() != data:
+                    raise ValueError("Refusing to replace a different converted checkpoint")
+        finally:
+            temporary.unlink(missing_ok=True)
     return {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
             "weights_sha256": hashlib.sha256(data).hexdigest(), "observation_size": 899,
             "legacy_coefficient": coefficient}

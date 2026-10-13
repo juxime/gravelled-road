@@ -144,6 +144,7 @@ class ParagonSweepJobTests(SelfplaySweepJobTests):
         (self.root / "scripts/darkchess_paragons.py").write_text(
             "import os,sys\n"
             "options=dict(arg[2:].split('=',1) for arg in sys.argv[2:])\n"
+            "os.environ['MOCK_DRAIN_FILE']=options.get('drain-file','unused')\n"
             "os.execv('./build/puffer_darkchess_paragons', ['puffer_darkchess_paragons', 'sweep', "
             "'--sweep.max_runs=0', '--sweep.resume_dir=logs/darkchess_paragons/darkchess', "
             "'--sweep.max_seconds='+options['max-seconds'], '--sweep.gpus='+options['gpus'], '--train.gpus=1'])\n")
@@ -155,8 +156,46 @@ class ParagonSweepJobTests(SelfplaySweepJobTests):
         self.assertEqual(p.returncode, 0, (out, err))
         self.assertIn("--sweep.gpus=6", (self.root / "arguments").read_text())
         self.assertIn("--train.gpus=1", (self.root / "arguments").read_text())
-        self.assertEqual((self.root / "qualification_args").read_text(), "--gpus=6")
+        self.assertEqual((self.root / "qualification_args").read_text(), "--gpus=6 --teacher=paired")
         self.assertEqual((self.root / "omp_threads").read_text(), "8")
+
+    def test_warning_during_qualification_does_not_start_training(self):
+        (self.root / "scripts/qualify_darkchess_paragons.py").write_text(
+            "import pathlib,time\npathlib.Path('ready').touch()\ntime.sleep(0.15)\n")
+        p = self.start("exit 0")
+        self.ready()
+        p.send_signal(signal.SIGUSR1)
+        p.wait(timeout=3)
+        self.assertEqual(p.returncode, 0)
+        self.assertFalse((self.root / "arguments").exists())
+        self.assertEqual((self.root / "requeues").read_text(), "requeue 12345\n")
+
+    def check_persistent_warning(self, requeue):
+        p = self.start('touch ready\nwhile [[ ! -f "$MOCK_DRAIN_FILE" ]]; do sleep 0.02; done\nexit 0',
+                       {"DARKCHESS_REQUEUE": str(requeue)})
+        self.ready()
+        p.send_signal(signal.SIGUSR1)
+        p.wait(timeout=3)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual((self.root / "requeues").exists(), bool(requeue))
+        self.assertEqual(len(list((self.root / "logs/darkchess_paragons").glob("drain-*"))), 1)
+
+    def test_warning_drains_and_requeues(self):
+        self.check_persistent_warning(1)
+
+    def test_worker_warning_drains_without_requeuing_allocation(self):
+        self.check_persistent_warning(0)
+
+    def test_dispatch_budget_respects_actual_allocation_end(self):
+        p = self.start("exit 0", {"DARKCHESS_ALLOCATION_END_EPOCH": str(int(time.time()) + 6000),
+                                  "DARKCHESS_SWEEP_MAX_SECONDS": "84300"})
+        p.communicate(timeout=3)
+        self.assertEqual(p.returncode, 0)
+        option = next(arg for arg in (self.root / "arguments").read_text().split()
+                      if arg.startswith("--sweep.max_seconds="))
+        seconds = int(option.split("=")[1])
+        self.assertGreater(seconds, 3800)
+        self.assertLessEqual(seconds, 3900)
 
     def test_parallel_trials_require_enough_allocated_resources(self):
         for env in ({"SLURM_GPUS_ON_NODE": "6", "SLURM_CPUS_PER_TASK": "8"},
@@ -190,6 +229,45 @@ class ParagonSweepJobTests(SelfplaySweepJobTests):
                 self.assertEqual(p.returncode, 0, (out, err))
                 self.assertEqual((self.root / "arguments").exists(), not stop)
                 self.assertEqual((self.root / "requeues").exists(), not stop)
+
+
+class HolderStepTests(unittest.TestCase):
+    def run_holder(self, remaining):
+        from datetime import datetime, timezone
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir(); (root / "bin").mkdir()
+            (root / "logs/darkchess_paragons").mkdir(parents=True)
+            script = root / "scripts/run_darkchess_paragons_holder.sh"
+            script.write_text((ROOT / "scripts/run_darkchess_paragons_holder.sh").read_text())
+            end = datetime.fromtimestamp(time.time() + remaining, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            control = root / "bin/scontrol"
+            control.write_text(f'#!/bin/bash\nprintf "JobId=12345 EndTime={end}\\n"\n')
+            control.chmod(0o755)
+            run = root / "bin/srun"
+            run.write_text('#!/bin/bash\nprintf "%s\\n" "$*" > step-arguments\n'
+                'printf "%s %s %s\\n" "$DARKCHESS_REQUEUE" "$DARKCHESS_TEACHER_MODE" "$DARKCHESS_SWEEP_MAX_SECONDS" > step-env\n'
+                'touch logs/darkchess_paragons/STOP\n')
+            run.chmod(0o755)
+            env = dict(os.environ, SLURM_JOB_ID="12345", PATH=str(root / "bin") + os.pathsep + os.environ["PATH"])
+            result = subprocess.run(["bash", str(script)], env=env, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return (root / "step-arguments").read_text(), (root / "step-env").read_text()
+
+    def test_uses_one_day_six_gpu_step_without_requeuing_holder(self):
+        args, env = self.run_holder(7 * 86400)
+        for value in ("--jobid=12345", "--gres=gpu:6", "--cpus-per-task=48", "--mem=144G", "--time=1440", "--exact", "--exclusive"):
+            self.assertIn(value, args)
+        self.assertEqual(env.strip(), "0 paired 84300")
+
+    def test_step_duration_never_exceeds_parent_allocation(self):
+        args, env = self.run_holder(7200)
+        minutes = int(next(arg for arg in args.split() if arg.startswith("--time=")).split("=")[1])
+        self.assertLess(minutes, 120)
+        self.assertGreater(minutes, 115)
+        seconds = int(env.split()[-1])
+        self.assertGreater(seconds, 4900)
+        self.assertLessEqual(seconds, 4980)
 
 
 if __name__ == "__main__":

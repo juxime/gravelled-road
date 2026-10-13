@@ -10,6 +10,13 @@ int learner_minibatches(int buffers, int primary_per_buffer, int horizon, int si
     return puf_learner_minibatches(buffers, primary_per_buffer, horizon, size, replay);
 }
 
+float encoded_ply(int ply) {
+    char view[65]; memset(view, '?', 64); view[64] = 0;
+    float obs[DC_OBS_SIZE];
+    dc_encode_view(view, 1, ply, 0.001f, obs);
+    return obs[DC_PLY_FEATURE];
+}
+
 DCGame* game_create(void) {
     DCGame* game = (DCGame*)malloc(sizeof(DCGame));
     dc_reset(game);

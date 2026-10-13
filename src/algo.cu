@@ -1544,11 +1544,6 @@ __global__ void ppo_loss_compute(
         float ret = to_float(g.returns[nt]);
         float val_pred = to_float(a.values_pred[logits_base]);
         float ent_coef = *a.ent_coef;
-#ifdef PUF_ENT_COEF_OBS_INDEX
-        // Per-episode coefficients must be read from the sampled transition,
-        // never from the environment's current (possibly already reset) game.
-        ent_coef = to_float(a.observations[nt * a.observation_stride + PUF_ENT_COEF_OBS_INDEX]);
-#endif
         float d_entropy_term = inv_NT * (-ent_coef);
         float logratio = a.grad_values_pred[nt] - to_float(g.old_logprobs[nt]);
         float ratio = __expf(logratio);
@@ -1603,7 +1598,7 @@ __global__ void ppo_loss_compute(
             int logits_offset = 0;
             for (int h = 0; h < a.num_atns; ++h) {
                 int A = a.act_sizes[h];
-#if defined(PUF_ENT_COEF_OBS_INDEX) || defined(PUF_ENTROPY_UNIFORM_KL)
+#ifdef PUF_ENTROPY_UNIFORM_KL
                 int legal_count = 0;
                 for (int j = 0; j < A; ++j)
                     legal_count += to_float(a.action_mask[at_base + logits_offset + j]) > 0.0f;

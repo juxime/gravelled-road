@@ -4,8 +4,10 @@ import configparser
 import ctypes
 import json
 import math
+import os
 from pathlib import Path
 import random
+import signal
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,7 @@ import darkchess_paragons as cycles
 import evaluate_darkchess_paragons as matches
 from convert_darkchess_policy import convert, fp32
 from qualify_darkchess_paragons import validate_initialization
+from promotion_confidence import binomial_lower, confirmation_confidence
 
 
 class ParagonTests(unittest.TestCase):
@@ -50,7 +53,7 @@ class ParagonTests(unittest.TestCase):
         paragons = [self.cycle.freeze(self.model(i), i, "initial opponent") for i in range(count)]
         state = {"format": 1, "cycle": 0, "threshold": 0.9, "paragons": paragons,
                  "hero_id": paragons[-1]["paragon_id"], "promotions": [], "retention": "all",
-                 "games_per_opponent": 4, "confirmation_games_per_opponent": 20,
+                 "games_per_opponent": 4, "confirmation_games_per_opponent": 200,
                  "threads": 1, "seed": 73, "entropy_schedule": "beta0 / (1 + epoch)^beta_alpha"}
         matches.atomic_json(self.cycle.registry, state)
         return state
@@ -58,15 +61,16 @@ class ParagonTests(unittest.TestCase):
     def confirmation(self, state, row, scores):
         _, _, manifest = self.cycle.manifest(state)
         opponents = []
+        games = state["confirmation_games_per_opponent"]
         for p, score in zip(state["paragons"], scores):
-            wins = round(score * 20)
+            wins = round(score * games)
             white = wins // 2
             black = wins - white
             opponents.append({"paragon_id": p["paragon_id"], "weights_sha256": p["weights_sha256"],
-                              "wins": wins, "draws": 0, "losses": 20-wins, "score": wins/20,
-                              "invalids": 0, "white": [white, 0, 10-white], "black": [black, 0, 10-black]})
+                              "wins": wins, "draws": 0, "losses": games-wins, "score": wins/games,
+                              "invalids": 0, "white": [white, 0, games//2-white], "black": [black, 0, games//2-black]})
         return manifest, {"league_id": manifest["id"], "candidate_sha256": row["weights_sha256"],
-                          "games_per_opponent": 20, "opponents": opponents,
+                          "games_per_opponent": games, "opponents": opponents,
                           "minimum_score": min(scores), "mean_score": sum(scores)/len(scores),
                           "hero_score": scores[-1]}
 
@@ -77,10 +81,107 @@ class ParagonTests(unittest.TestCase):
         self.assertFalse(self.cycle.promote(row, state, manifest, report, self.root / "proof.json"))
         self.assertEqual(len(self.cycle.load()["paragons"]), 4)
 
+    def test_raw_ninety_percent_does_not_pass_confidence_gate(self):
+        state, row = self.state(), self.model(10)
+        manifest, report = self.confirmation(state, row, [0.9] * 4)
+        evidence = confirmation_confidence(report, state["threshold"])
+        self.assertLess(evidence["minimum_lower_bound"], 0.9)
+        self.assertFalse(self.cycle.promote(row, state, manifest, report, self.root / "proof.json"))
+
+    def test_binomial_bounds_known_values_and_color_consistency(self):
+        self.assertEqual(binomial_lower(0, 20, 0.05), 0)
+        self.assertAlmostEqual(binomial_lower(20, 20, 0.05), 0.05 ** (1/20))
+        # P(X>=1) = 1-(1-p)^10; invert that exact tail.
+        self.assertAlmostEqual(binomial_lower(1, 10, 0.05), 1 - 0.95 ** 0.1, places=12)
+        self.assertLess(binomial_lower(90, 100, 0.005), binomial_lower(90, 100, 0.05))
+        state, row = self.state(), self.model(10)
+        _, report = self.confirmation(state, row, [1] * 4)
+        self.assertTrue(confirmation_confidence(report, 0.9)["passed"])
+        report["opponents"][0]["white"] = [99, 1, 0]
+        with self.assertRaisesRegex(ValueError, "Color outcomes"):
+            confirmation_confidence(report, 0.9)
+
+    def test_concurrent_conversion_has_no_temporary_file_race(self):
+        from concurrent.futures import ThreadPoolExecutor
+        source = self.model(10, 901)["weights"]
+        output = self.root / "converted.bin"
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            results = list(executor.map(lambda _: convert(source, output, 8, 1), range(16)))
+        self.assertEqual({result["weights_sha256"] for result in results}, {matches.digest(output)})
+        self.assertEqual(list(self.root.glob("converted.bin.tmp.*")), [])
+        with self.assertRaisesRegex(ValueError, "different converted"):
+            convert(self.model(11, 901)["weights"], output, 8, 1)
+
+    def test_drain_during_child_launch_is_forwarded(self):
+        self.state()
+        handlers, signals = {}, []
+        class Child:
+            def poll(self): return 0 if signals else None
+            def send_signal(self, sig): signals.append(sig)
+            def wait(self):
+                self_test.assertEqual(signals, [signal.SIGUSR1])
+                return 0
+        self_test = self
+        def launch(*args, **kwargs):
+            handlers[signal.SIGUSR1](signal.SIGUSR1, None)
+            return Child()
+        with patch.object(cycles.signal, "signal", lambda sig, callback: handlers.update({sig: callback})), \
+             patch.object(cycles.subprocess, "Popen", launch):
+            self.assertEqual(self.cycle.run(60), 0)
+
+    def test_native_pending_drain_precedes_cuda_initialization(self):
+        native = ROOT / "build" / cycles.TRAINER_NAME
+        if not native.exists(): self.skipTest("Build the native trainer first")
+        code = "import os,signal,sys; signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGUSR1}); os.kill(os.getpid(),signal.SIGUSR1); os.execv(sys.argv[1],[sys.argv[1],'sweep'])"
+        result = subprocess.run([sys.executable, "-c", code, str(native)], cwd=ROOT,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("drained before initialization", result.stdout)
+        request = self.root / "allocation-drain"
+        request.touch()
+        result = subprocess.run([str(native), "sweep", f"--sweep.drain_file={request}"], cwd=ROOT,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("drained before initialization", result.stdout)
+
+    def test_persistent_drain_prevents_controller_startup(self):
+        self.state()
+        request = self.root / "drain"; request.touch()
+        for cls, gpus in ((cycles.Cycle, 1), (cycles.PairedCycle, 6)):
+            controller = cls(self.cycle.directory, self.cycle.archive, gpus=gpus, drain_file=request)
+            with patch.object(cycles.signal, "signal"), patch.object(cycles.subprocess, "Popen") as launch:
+                self.assertEqual(controller.run(60), 0)
+                launch.assert_not_called()
+
+    def test_paired_search_uses_disjoint_devices_and_independent_histories(self):
+        self.state()
+        paired = cycles.PairedCycle(self.cycle.directory, self.cycle.archive, gpus=6)
+        launches, children = [], []
+        class Child:
+            stopped = False
+            def poll(self): return 0 if self.stopped else None
+            def send_signal(self, sig): self.stopped = True
+            def wait(self): return 0
+        def launch(command, **kwargs):
+            values = dict(arg[2:].split("=", 1) for arg in command[2:])
+            launches.append((values, kwargs["env"]["CUDA_VISIBLE_DEVICES"]))
+            child = Child(); children.append(child)
+            if len(children) == 2: (self.cycle.directory / "STOP").touch()
+            return child
+        with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="7,2,5,0,1,3"), \
+             patch.object(cycles.signal, "signal"), patch.object(cycles.subprocess, "Popen", launch):
+            self.assertEqual(paired.run(60), 0)
+        self.assertEqual([row[1] for row in launches], ["7,2,5", "0,1,3"])
+        self.assertEqual([row[0]["sweep.gpus"] for row in launches], ["3", "3"])
+        self.assertEqual([row[0]["teacher.enabled"] for row in launches], ["1", "0"])
+        self.assertTrue(all(row[0]["base.load_model_path"] == "None" for row in launches))
+        self.assertNotEqual(launches[0][0]["sweep.resume_dir"], launches[1][0]["sweep.resume_dir"])
+        self.assertEqual(len(paired.load()["paragons"]), 4)
+
     def test_promotion_retains_every_paragon_and_changes_cycle_identity(self):
         state, row = self.state(), self.model(10)
         old_ids = [p["paragon_id"] for p in state["paragons"]]
-        manifest, report = self.confirmation(state, row, [0.9]*4)
+        manifest, report = self.confirmation(state, row, [1]*4)
         self.assertTrue(self.cycle.promote(row, state, manifest, report, self.root / "proof.json"))
         current = self.cycle.load()
         self.assertEqual(current["cycle"], 1)
@@ -172,14 +273,15 @@ class ParagonTests(unittest.TestCase):
         self.assertEqual(matches.digest(hero["weights"]), original_hash)
         self.assertEqual(args["sweep.train.teacher_coef0.enabled"], "1")
         self.assertEqual(args["sweep.train.teacher_alpha.enabled"], "1")
-        self.assertIn("_mask64_random_teacher", args["sweep.resume_dir"])
+        self.assertIn("_mask64_long_ply10000_random_teacher", args["sweep.resume_dir"])
         plain = cycles.Cycle(self.cycle.directory, self.cycle.archive, teacher="none")
         self.assertNotEqual(plain.manifest(state)[0], cycle.manifest(state)[0])
         config = configparser.ConfigParser(interpolation=None)
         config.read(ROOT / "config/darkchess.ini")
         self.assertEqual(config["sweep.train.teacher_coef0"]["distribution"], "log_normal")
-        self.assertEqual(config.getfloat("sweep.train.teacher_coef0", "min"), 0.001)
-        self.assertEqual(config.getfloat("sweep.train.teacher_coef0", "max"), 10)
+        self.assertEqual(config.getfloat("sweep.train.teacher_coef0", "min"), 0.0001)
+        self.assertEqual(config.getfloat("sweep.train.teacher_coef0", "max"), 1)
+        self.assertGreater(config.getfloat("sweep.train.teacher_alpha", "min"), 0)
 
     def test_controller_expands_training_policy_and_preserves_archived_hero(self):
         state = self.state()
@@ -252,7 +354,7 @@ class ParagonTests(unittest.TestCase):
         def evaluation(weights, hidden, layers, manifest, games, seed, threads, report_path):
             state = self.cycle.load()
             row = {"weights_sha256": matches.digest(weights)}
-            _, report = self.confirmation(state, row, [0.95] * len(state["paragons"]))
+            _, report = self.confirmation(state, row, [1] * len(state["paragons"]))
             matches.atomic_json(report_path, report)
             return report
 
@@ -347,6 +449,7 @@ class ParagonTests(unittest.TestCase):
                                     ("vec", "total_agents", "1024"),
                                     ("train", "minibatch_size", "4096"),
                                     ("train", "horizon", "128"),
+                                    ("env", "max_plies", "1000"),
                                     ("base", "checkpoint_interval", "100")]:
             changed = configparser.ConfigParser(interpolation=None);changed.read(old)
             changed[section][key] = value

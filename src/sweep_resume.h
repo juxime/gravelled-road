@@ -57,6 +57,7 @@ static int sweep_history_read(Ini* old, Ini* current, SweepParam* params,
             {"policy", "hidden_size"}, {"policy", "num_layers"},
             {"vec", "total_agents"}, {"train", "minibatch_size"},
             {"train", "horizon"}, {"base", "checkpoint_interval"},
+            {"env", "max_plies"},
         };
         for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
             DictItem* a = sweep_find(old, fields[i][0], fields[i][1]);

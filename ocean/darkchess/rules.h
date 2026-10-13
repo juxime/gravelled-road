@@ -27,7 +27,10 @@
 #define DC_COEF_FEATURE (DC_BOARD_FEATURES + 4)
 #define DC_OBS_SIZE (DC_BOARD_FEATURES + 3)
 #define DC_LEGACY_OBS_SIZE (DC_BOARD_FEATURES + 5)
-#define DC_MAX_PLIES 1000
+#define DC_MAX_PLIES 10000
+// Frozen checkpoints were trained with this feature scale. The arena draw
+// limit is independent: changing it must not change their observations.
+#define DC_PLY_SCALE 1000.0f
 
 static const int DC_RAYS[8][2] = {
     {0, 1}, {1, 1}, {1, 0}, {1, -1}, {0, -1}, {-1, -1}, {-1, 0}, {-1, 1}
@@ -285,7 +288,7 @@ static void dc_encode_view(const char view[65], int color, int ply, float coeffi
         int code = relative == DC_UNKNOWN ? 13 : (relative < 0 ? 6 - relative : relative);
         obs[14 * square + code] = 1.0f;
     }
-    obs[DC_PLY_FEATURE] = (float)ply / DC_MAX_PLIES;
+    obs[DC_PLY_FEATURE] = (float)ply / DC_PLY_SCALE;
     obs[DC_TURN_FEATURE] = (ply % 2 == (color == -1));
     obs[DC_CONSTANT_FEATURE] = 1.0f;
 }

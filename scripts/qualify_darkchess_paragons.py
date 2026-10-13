@@ -3,6 +3,7 @@
 import argparse
 from array import array
 import configparser
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -46,7 +47,7 @@ def main():
     parser.add_argument("--gpus", type=int, default=1)
     parser.add_argument("--report", type=Path, default=ROOT / "logs/darkchess_paragons/qualification.json")
     parser.add_argument("--initialization", choices=["random", "hero"], default=INITIALIZATION)
-    parser.add_argument("--teacher", choices=["hero", "none"], default=TEACHER)
+    parser.add_argument("--teacher", choices=["hero", "none", "paired"], default=TEACHER)
     args = parser.parse_args()
     if args.gpus < 1:
         parser.error("--gpus must be positive")
@@ -54,6 +55,31 @@ def main():
     devices = visible.split(",") if visible is not None else [str(i) for i in range(args.gpus)]
     if len(devices) < args.gpus:
         raise ValueError("Fewer visible CUDA devices than requested qualification trials")
+    if args.teacher == "paired":
+        if args.gpus < 2 or args.gpus % 2:
+            parser.error("Paired qualification requires an even number of GPUs")
+        count = args.gpus // 2
+        def qualify_arm(index, teacher):
+            report = args.report.with_name(args.report.stem + f".{teacher}.json")
+            subset = devices[index * count:(index + 1) * count]
+            subprocess.run(["/usr/bin/python3", str(Path(__file__).resolve()),
+                f"--gpus={count}", f"--teacher={teacher}", f"--initialization={args.initialization}",
+                f"--report={report}"], check=True,
+                env=dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(subset)))
+            value = json.loads(report.read_text())
+            value["devices"] = subset
+            return value
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(qualify_arm, i, teacher)
+                       for i, teacher in enumerate(("hero", "none"))]
+            arms = [future.result() for future in futures]
+        result = {"passed": all(arm["passed"] for arm in arms), "teacher": "paired",
+                  "gpu_count": args.gpus, "arms": arms, "games": sum(arm["games"] for arm in arms),
+                  "checked_at_utc": time.time(), "job_id": os.environ.get("SLURM_JOB_ID"),
+                  "step_id": os.environ.get("SLURM_STEP_ID")}
+        atomic_json(args.report, result)
+        print(json.dumps(result), flush=True)
+        return
     for device in devices[:args.gpus]:
         subprocess.run([str(ROOT / "build" / CUDA_TEST_NAME)], check=True,
                        env=dict(os.environ, CUDA_VISIBLE_DEVICES=device))
@@ -111,6 +137,17 @@ def main():
             kl = config.getfloat("metrics", "train/teacher_kl")
             if not math.isfinite(kl) or kl < -1e-5:
                 raise ValueError("Invalid teacher KL loss")
+            if not 0 < config.getfloat("train", "teacher_coef0") <= 1.000001 or config.getfloat("train", "teacher_alpha") < 0.25:
+                raise ValueError("Teacher regularization must be capped and decay")
+        elif (config.getint("teacher", "enabled") or config["teacher"]["model_path"] != "None"
+                or config.getint("sweep.train.teacher_coef0", "enabled")
+                or config.getint("sweep.train.teacher_alpha", "enabled")):
+            raise ValueError("The baseline must not load or tune a teacher")
+        if config.getint("env", "max_plies") != 10000:
+            raise ValueError("Qualification must use the arena draw cap")
+        updates = config.getint("metrics", "train/optimizer_updates")
+        if updates != config.getint("metrics", "epoch") * 8:
+            raise ValueError("Unexpected learner optimizer-update count")
         epochs = config.getint("metrics", "epoch")
         beta = config.getfloat("metrics", "train/entropy_beta")
         expected_beta = config.getfloat("train", "beta0") / epochs**config.getfloat("train", "beta_alpha")

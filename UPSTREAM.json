@@ -8,7 +8,7 @@
       "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/algo.cu",
       "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
       "upstream_sha256": "beb55f848076b6e089b015cf90970bb0d7a38290aa6e1ff74c961d9d4e1471f1",
-      "local_sha256": "373a754a87837f45d728e22dd2376934f89f4e772596729120a2e18b34af00bc",
+      "local_sha256": "a25b4d72842ae9373e6fe088ab9ff5bb57226ab4fc271edfbf1f722ba7257b88",
       "initial_source_snapshot_sha256": "beb55f848076b6e089b015cf90970bb0d7a38290aa6e1ff74c961d9d4e1471f1"
     },
     {
@@ -16,7 +16,7 @@
       "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/pufferl.cu",
       "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
       "upstream_sha256": "046688e753bf5b3c5485c0e061abeb8a19606db4556b83e243466fc3274d058f",
-      "local_sha256": "54548f006c0c3962e2f03699d65a85029ef16a0d5b3935dd2c727a5df8053259",
+      "local_sha256": "5e7670c71e5510e6f30004e0b9841c722a829aae1e1fa283ddf1ba281e1e8ee2",
       "initial_source_snapshot_sha256": "3901ddcb49e29509c88f6963a0c1518695dff18cff5c49563f68cf3fe988f6ab"
     },
     {
@@ -48,7 +48,7 @@
       "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/config/default.ini",
       "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
       "upstream_sha256": "7f493977f49f2537a59c18c2a283f062e5d6063d9e130c2d15f6be075cda1084",
-      "local_sha256": "73eeb9c25d89a210d9bb12c89c1a3ce67923c6745dcf1a323826b6e784e19422",
+      "local_sha256": "fb91e25e2911817f7b16734941a19752f3db34233e2ddc13d639a62bab3083ca",
       "initial_source_snapshot_sha256": "cfcff628c951a905f2f413774ffa9135df516df4f3f85210535a76becd683c41"
     },
     {

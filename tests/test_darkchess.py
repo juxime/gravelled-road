@@ -61,6 +61,7 @@ class Native:
         signatures = {
             "learner_row": ([integer, integer, integer], integer),
             "learner_minibatches": ([integer, integer, integer, integer, C.c_float], integer),
+            "encoded_ply": ([integer], C.c_float),
             "bridge_free": ([ptr], None), "game_create": ([], ptr),
             "game_set": ([ptr, C.POINTER(C.c_int8), integer, integer, integer, integer, integer], None),
             "game_moves": ([ptr, integer, C.POINTER(integer), C.c_void_p], integer),
@@ -143,6 +144,18 @@ class DarkchessTests(unittest.TestCase):
             self.assertEqual(len(self.native.moves(game, color)), 20)
             self.assertEqual(self.native.view(game, color), oracle_view(board, color))
             self.assertEqual(self.native.view(game, color).count("?"), 32)
+
+    def test_arena_ply_cap_does_not_draw_at_one_thousand(self):
+        self.assertEqual(self.lib.encoded_ply(1000), 1)
+        self.assertEqual(self.lib.encoded_ply(10000), 10)
+        fen = "4k3/8/8/8/8/8/8/4K2R w - - 0 1"
+        early = self.game(fen, ply=999)
+        self.play(early, "h1h2", limit=10000)
+        self.assertEqual(self.native.read(early)[1][3], 1000)
+        self.assertEqual(self.native.read(early)[1][5], 0)
+        final = self.game(fen, ply=9999)
+        self.play(final, "h1h2", limit=10000)
+        self.assertEqual(self.native.read(final)[1][3:7], [10000, 1, 1, 0])
 
     def test_learner_minibatches_exclude_frozen_opponent_rows(self):
         # Two buffers with 48 learner + 16 historical rows each (smoke run).

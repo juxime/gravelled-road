@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "build/evaluate_darkchess_league"
-GPU_BINARY = ROOT / "build/evaluate_darkchess_gpu"
+GPU_BINARY = ROOT / "build/evaluate_darkchess_gpu_long"
 MAGIC = 0x44435031
 
 
@@ -56,7 +56,7 @@ def manifest_id(manifest):
     return hashlib.sha256(json.dumps(identity(manifest), sort_keys=True).encode()).hexdigest()
 
 
-def make_manifest(opponents, hero_id, coefficient=0.001, max_plies=1000):
+def make_manifest(opponents, hero_id, coefficient=0.001, max_plies=10000):
     manifest = {"format": 1, "coefficient": coefficient, "max_plies": max_plies,
                 "hero_id": hero_id, "opponents": opponents}
     manifest["id"] = manifest_id(manifest)
@@ -72,7 +72,7 @@ def validate_manifest(manifest, verify_weights=True):
         raise ValueError("Need distinct paragon IDs and a registered hero")
     if not math.isfinite(manifest["coefficient"]) or manifest["coefficient"] <= 0:
         raise ValueError("Invalid entropy conditioning")
-    if not 1 <= manifest["max_plies"] <= 1000:
+    if not 1 <= manifest["max_plies"] <= 10000:
         raise ValueError("Invalid game length")
     for p in opponents:
         if not p["paragon_id"] or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for ch in p["paragon_id"]):
