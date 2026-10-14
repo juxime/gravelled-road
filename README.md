@@ -2,7 +2,41 @@
 
 This is a Git-backed fork of [PufferAI/PufferLib](https://github.com/PufferAI/PufferLib), based on upstream commit `6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2` on `5.0`. The local branch is `darkchess/paragon-cycles`; the `upstream` remote retains PufferLib's history. [UPSTREAM.json](UPSTREAM.json) records the source provenance. Generated models, logs, reports, dependencies, and arena credentials are excluded from Git.
 
-The native C environment implements MIT fog-of-war chess, using PufferLib's CUDA PPO/MinGRU trainer and Protein hyperparameter tuner. The current run uses **iterative paragon cycles**:
+**Continuing checkpoint league**
+
+`scripts/darkchess_checkpoint_league.py` continues the width-512, four-layer learner
+from the uniform-random training checkpoint. At every 6.29M agent steps it evaluates
+256 fresh, color-balanced games against each selected frozen bot and uniform random.
+At least 90% **wins against every opponent** triggers an independent 1,024-game
+confirmation per opponent. Only another 90% win rate freezes a new, read-only bot.
+Draws do not count as wins. These are observed win rates, not confidence bounds.
+
+The neural pool contains the four newest bots and up to four distinct bots sampled
+uniformly from the older archive. It stays fixed until promotion. All archived bots
+remain available. Half of neural games face the newest bot; seven fixed inference
+slots share the remainder across the other selected bots. With fewer than eight
+bots, slots repeat the available opponents. Each new game independently has a 10%
+chance of using uniform random instead. Colors are randomized during training.
+The learner and optimizer continue through evaluations and promotions; replacing
+opponents starts fresh games and recurrent states. Training uses synchronous
+rollouts so no prefetched data crosses a pool change. Frozen rows never enter PPO.
+
+The durable registry, archive, evaluation reports, and active trainer log live under
+`logs/darkchess_checkpoint_league/`. Only the latest two ordinary learner snapshots
+are retained; promoted bots are never pruned. A Slurm restart restores the latest
+network weights and pool, with a fresh optimizer. The 32 GiB / one-GPU / eight-CPU
+job requeues after preemption and before its 48-hour wall limit:
+
+```bash
+sbatch scripts/darkchess_checkpoint_league.sbatch \
+  --initial-weights checkpoints/darkchess_random/darkchess/uniform_random_20261014_1747/0000000099614720.bin
+# Finish at the next saved checkpoint and stop:
+touch logs/darkchess_checkpoint_league/STOP
+```
+
+**Earlier paragon-cycle experiments**
+
+The native C environment implements MIT fog-of-war chess, using PufferLib's CUDA PPO/MinGRU trainer and Protein hyperparameter tuner. The earlier run uses **iterative paragon cycles**:
 
 1. Start each trial from a **randomly initialized width-512, four-layer student**, with a fresh optimizer and recurrent memories. Every trial uses initialization seed 73. Train through self-play against the current policy and historical checkpoints from that trial. Two independent searches use three GPUs each: one has a **separate frozen hero supplying decaying teacher KL targets**, and the other loads **no teacher**. Both use the corrected action-mask path and otherwise identical search bounds and training shapes.
 2. Evaluate the candidate against **every archived paragon**, including the latest hero: 256 games per opponent, split equally between colors. Protein maximizes the **minimum** opponent score.

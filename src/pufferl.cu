@@ -1079,6 +1079,20 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         if (vec->num_policies > 1 && frozen_pct > 0.0f) {
             frozen_start = env_count - (int)(frozen_pct * env_count);
         }
+#ifdef PUFFER_DARKCHESS
+        if (dict_get(vk, "league_layout")) {
+            assert(vec->num_policies == 9 && frozen_start == 0 && env_count >= 16);
+            for (int e = 0; e < env_count; e++) {
+                Env* eptr = &vec->envs[env_start + e];
+                assert(eptr->num_agents == 2);
+                // Fixed tensor layout: half the neural games face the newest
+                // frozen bot; the remaining seven slots share the other half.
+                int half = env_count / 2;
+                eptr->agents[1].policy = e < half ? 1
+                    : 2 + (e - half) * 7 / (env_count - half);
+            }
+        }
+#endif
         int* counts = (int*)calloc(vec->num_policies, sizeof(int));
         for (int e = 0; e < env_count; e++) {
             Env* eptr = &vec->envs[env_start + e];
@@ -2710,6 +2724,7 @@ static DCLeagueResult darkchess_league_eval(Ini* ini, const char* weights, const
 typedef struct {
     int policy_idx;
     long opp_started_step;
+    uint64_t frozen_hash;
 } SelfplayHist;
 
 typedef struct {
@@ -2736,6 +2751,45 @@ void selfplay_add_checkpoint(Selfplay* sp, const char* path) {
 const char* selfplay_sample(Selfplay* sp) {
     int idx = (int)(rand_r(&sp->rng) % (unsigned int)sp->pool_size);
     return sp->pool[idx];
+}
+
+static void selfplay_external_load(Selfplay* sp, const char* path) {
+    Ini pool = {};
+    puf_ini_load_file(&pool, path);
+    sp->pool_size = 0;
+    for (int s = 0; s < sp->num_hist; s++) {
+        char section[64];
+        snprintf(section, sizeof(section), "opponent.slot%d", s);
+        const char* weights = puf_ini_get_str(&pool, section, "weights");
+        assert(weights && strcmp(weights, "None") && access(weights, R_OK) == 0);
+        assert(sp->pool_size < sp->max_size);
+        snprintf(sp->pool[sp->pool_size++], SELFPLAY_PATH_MAX, "%s", weights);
+    }
+    puf_ini_free(&pool);
+}
+
+extern char** environ;
+static int checkpoint_callback(Ini* ini, const char* weights, long step) {
+    const char* script = puf_ini_get_str(ini, "selfplay", "checkpoint_callback");
+    if (!script || !strcmp(script, "None")) return 0;
+    assert(puf_ini_get(ini, "train", "gpus") == 1);
+    const char* state = puf_ini_get_str(ini, "selfplay", "checkpoint_callback_state");
+    char step_arg[64];
+    snprintf(step_arg, sizeof(step_arg), "%ld", step);
+    char* args[] = {(char*)"python3", (char*)script, (char*)"checkpoint",
+        (char*)"--state", (char*)state, (char*)"--weights", (char*)weights,
+        (char*)"--step", step_arg, NULL};
+    fflush(NULL);
+    pid_t pid;
+    int error = posix_spawnp(&pid, "python3", NULL, NULL, args, environ);
+    assert(error == 0 && "Cannot start checkpoint league callback");
+    int status = 0;
+    pid_t done;
+    do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+    assert(done == pid && WIFEXITED(status)
+        && (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3)
+        && "Checkpoint league callback failed; stopping to preserve its state");
+    return WEXITSTATUS(status) == 3;
 }
 
 extern char** environ;
@@ -3271,6 +3325,9 @@ EvalResult run_eval(Ini* ini, TrainContext* ctx, int mode, int verbose,
 
 TrainResult run_train(Ini* ini, TrainContext* ctx) {
     int use_selfplay = puf_ini_get(ini, "selfplay", "enabled");
+    const char* external_pool = puf_ini_get_str(ini, "selfplay", "external_pool");
+    int use_external_pool = use_selfplay && external_pool && strcmp(external_pool, "None");
+    assert(!use_external_pool || !puf_ini_get(ini, "base", "async"));
     if (!use_selfplay) {
         puf_ini_put(ini, "vec.num_policies", "1");
         puf_ini_put(ini, "vec.hist_policy_percent", "0");
@@ -3342,11 +3399,15 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         selfplay.rng = puf_ini_get(ini, "selfplay", "seed") + pufferl->hypers.rank;
         long current_step = pufferl->global_step * pufferl->hypers.world_size;
 
-        selfplay_add_checkpoint(&selfplay, initial_checkpoint);
+        if (use_external_pool) selfplay_external_load(&selfplay, external_pool);
+        else selfplay_add_checkpoint(&selfplay, initial_checkpoint);
         for (int s = 0; s < selfplay.num_hist; s++) {
             SelfplayHist* hist = &selfplay.hist[s];
             hist->policy_idx = s + 1;
-            pufferl_load_policy(pufferl, hist->policy_idx, selfplay_sample(&selfplay));
+            pufferl_load_policy(pufferl, hist->policy_idx,
+                use_external_pool ? selfplay.pool[s] : selfplay_sample(&selfplay));
+            if (use_external_pool)
+                hist->frozen_hash = policy_parameter_hash(&pufferl->policies[hist->policy_idx]);
             hist->opp_started_step = current_step;
         }
     }
@@ -3415,12 +3476,32 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
                     "%s", saved_checkpoint);
             }
         }
-        if (use_selfplay && saved_checkpoint[0]) {
-            selfplay_add_checkpoint(&selfplay, saved_checkpoint);
+        if (saved_checkpoint[0]) {
+            if (use_external_pool) {
+                for (int s = 0; s < selfplay.num_hist; s++)
+                    assert(policy_parameter_hash(&pufferl->policies[s + 1]) == selfplay.hist[s].frozen_hash
+                        && "Frozen league policy changed during PPO");
+                printf("league_checkpoint step=%ld optimizer_updates=%ld frozen_unchanged=1\n",
+                    pufferl->global_step, pufferl->optimizer_updates);
+            }
+            if (checkpoint_callback(ini, saved_checkpoint, pufferl->global_step)) break;
+            if (use_external_pool) {
+                char previous[SELFPLAY_MAX_HIST][SELFPLAY_PATH_MAX];
+                memcpy(previous, selfplay.pool, selfplay.num_hist * SELFPLAY_PATH_MAX);
+                selfplay_external_load(&selfplay, external_pool);
+                int changed = 0;
+                for (int s = 0; s < selfplay.num_hist; s++) {
+                    if (!strcmp(previous[s], selfplay.pool[s])) continue;
+                    pufferl_load_policy(pufferl, s + 1, selfplay.pool[s]);
+                    selfplay.hist[s].frozen_hash = policy_parameter_hash(&pufferl->policies[s + 1]);
+                    changed = 1;
+                }
+                if (changed) env_restart(pufferl);
+            } else if (use_selfplay) selfplay_add_checkpoint(&selfplay, saved_checkpoint);
         }
 
         // Opponent swap mid-episode: treat as truncate + reset (not boundary wait).
-        if (use_selfplay && selfplay.opp_timeout_steps > 0) {
+        if (use_selfplay && !use_external_pool && selfplay.opp_timeout_steps > 0) {
             long step = pufferl->global_step * pufferl->hypers.world_size;
             for (int s = 0; s < selfplay.num_hist; s++) {
                 SelfplayHist* hist = &selfplay.hist[s];

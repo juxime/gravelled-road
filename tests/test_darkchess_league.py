@@ -62,6 +62,19 @@ class LeagueTests(unittest.TestCase):
     def test_parallel_and_serial_evaluation_match_exactly(self):
         self.assertEqual(self.run_match(threads=1), self.run_match(threads=2))
 
+    def test_uniform_random_opponent_needs_no_weights_and_balances_colors(self):
+        config = configparser.ConfigParser(interpolation=None)
+        config["league"] = {"id": "0" * 64, "coefficient": "0.001", "max_plies": "1000"}
+        config["opponent.random"] = {"weights": "uniform_random", "hidden_size": "8", "num_layers": "1"}
+        with self.manifest.open("w") as stream:
+            config.write(stream)
+        result = self.run_match(games=32)
+        opponent = result["opponents"][0]
+        self.assertEqual(opponent["invalids"], 0)
+        self.assertEqual(sum(opponent["white"]), 16)
+        self.assertEqual(sum(opponent["black"]), 16)
+        self.assertEqual(opponent["wins"] + opponent["draws"] + opponent["losses"], 32)
+
     def test_rejects_truncated_weights(self):
         path = self.root / "bad.bin"
         path.write_bytes(self.a.read_bytes()[:-4])

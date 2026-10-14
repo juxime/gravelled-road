@@ -15,7 +15,7 @@
 
 typedef struct {
     char name[64], path[4096];
-    int hidden, layers;
+    int hidden, layers, random;
 } Opponent;
 
 static int number(const char* s, int lo, int hi) {
@@ -88,7 +88,7 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
         Opponent opponent, int games, int seed, float coefficient, int max_plies) {
     Weights *weights[2] = {0};
     PufferNet* nets[2] = {policy_load(candidate, hidden, layers, &weights[0]),
-        policy_load(opponent.path, opponent.hidden, opponent.layers, &weights[1])};
+        opponent.random ? NULL : policy_load(opponent.path, opponent.hidden, opponent.layers, &weights[1])};
     Env env = {0};
     Dict args = {0};
     dict_set(&args, "num_agents", 2); dict_set(&args, "num_bots", 0);
@@ -106,13 +106,14 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
         env.agents[i].action_mask = masks[i];
     }
     puf_reset(&env);
+    env.num_bots = opponent.random;
     DCLeagueOpponentResult result = {0};
     for (int game = 0; game < games; game++) {
         env.agent_color[0] = game % 2 ? -1 : 1;
         env.agent_color[1] = -env.agent_color[0];
         dc_write_observations(&env);
         memset(nets[0]->mingru->state, 0, (size_t)hidden * layers * sizeof(float));
-        memset(nets[1]->mingru->state, 0, (size_t)opponent.hidden * opponent.layers * sizeof(float));
+        if (nets[1]) memset(nets[1]->mingru->state, 0, (size_t)opponent.hidden * opponent.layers * sizeof(float));
         // Paired games share RNG streams by color. Identical policies therefore
         // produce complementary candidate outcomes and an exactly 0.5 score.
         uint64_t color_seed = ((uint64_t)(unsigned int)seed << 32)
@@ -120,8 +121,10 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
         uint64_t rng[2];
         for (int i = 0; i < 2; i++) rng[i] = color_seed
             ^ (env.agent_color[i] == 1 ? UINT64_C(0xa17ce54375b9812f) : UINT64_C(0x721c932aad587eff));
+        if (opponent.random) env.random_state = rng[1];
         do {
-            for (int i = 0; i < 2; i++) actions[i] = (float)policy_action(nets[i], observations[i], masks[i], &rng[i]);
+            for (int i = 0; i < 2; i++) if (nets[i])
+                actions[i] = (float)policy_action(nets[i], observations[i], masks[i], &rng[i]);
             puf_step(&env);
         } while (!terminals[0]);
         int outcome = (int)rewards[0];
@@ -134,7 +137,7 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
     }
     result.invalids = (int)env.log.invalids;
     result.plies = env.log.episode_length;
-    for (int i = 0; i < 2; i++) { free_puffernet(nets[i]); free(weights[i]); }
+    for (int i = 0; i < 2; i++) if (nets[i]) { free_puffernet(nets[i]); free(weights[i]); }
     return result;
 }
 #endif
@@ -168,6 +171,7 @@ int main(int argc, char** argv) {
         const char* path = dict_get_str(section, "weights");
         assert(strlen(path) < sizeof(o->path));
         snprintf(o->path, sizeof(o->path), "%s", path);
+        o->random = !strcmp(path, "uniform_random");
         o->hidden = (int)dict_get(section, "hidden_size"); o->layers = (int)dict_get(section, "num_layers");
     }
     assert(count > 0);

@@ -76,6 +76,7 @@ class Native:
             "scheduled_beta": ([C.c_float, C.c_float, integer], C.c_float), "env_color": ([ptr, integer], integer),
             "env_reward": ([ptr, integer], C.c_float), "env_terminal": ([ptr, integer], C.c_float),
             "env_ply": ([ptr], integer), "env_invalids": ([ptr], C.c_float), "env_reset": ([ptr], None),
+            "env_random_opponents": ([ptr, C.c_float], None), "env_has_random_opponent": ([ptr], integer),
         }
         for name, (args, result) in signatures.items():
             fn = getattr(self.lib, name)
@@ -144,6 +145,22 @@ class DarkchessTests(unittest.TestCase):
             self.assertEqual(len(self.native.moves(game, color)), 20)
             self.assertEqual(self.native.view(game, color), oracle_view(board, color))
             self.assertEqual(self.native.view(game, color).count("?"), 32)
+
+    def test_mixed_random_opponents_are_sampled_per_game_and_keep_both_agent_rows(self):
+        env = self.keep(self.lib.env_create(73, 0))
+        self.lib.env_random_opponents(env, 0.1)
+        random_games = 0
+        for _ in range(10000):
+            self.lib.env_reset(env)
+            random_games += self.lib.env_has_random_opponent(env)
+            self.assertEqual(self.lib.env_color(env, 0), -self.lib.env_color(env, 1))
+        self.assertTrue(850 <= random_games <= 1150, random_games)
+        self.lib.env_random_opponents(env, 1)
+        self.lib.env_reset(env)
+        for _ in range(2000):
+            actions = [next(i for i in range(ACTIONS) if self.lib.env_mask(env, p)[i]) for p in (0, 1)]
+            self.lib.env_step(env, *actions)
+        self.assertEqual(self.lib.env_invalids(env), 0)
 
     def test_arena_ply_cap_does_not_draw_at_one_thousand(self):
         self.assertEqual(self.lib.encoded_ply(1000), 1)

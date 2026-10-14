@@ -25,6 +25,7 @@ struct Env {
     DCGame game;
     uint64_t random_state;
     int agent_color[2], num_bots, bot_policy, max_plies;
+    float random_opponent_percent;
 };
 
 static void dc_write_observations(Env* env) {
@@ -51,6 +52,9 @@ static void dc_new_episode(Env* env) {
     // Alternate randomly by episode, including historical-opponent games.
     env->agent_color[0] = dc_random(&env->random_state) & 1 ? 1 : -1;
     env->agent_color[1] = -env->agent_color[0];
+    if (env->num_agents == 2 && env->random_opponent_percent > 0)
+        env->num_bots = (double)(dc_random(&env->random_state) >> 11) * 0x1.0p-53
+            < env->random_opponent_percent;
     dc_write_observations(env);
 }
 
@@ -68,6 +72,10 @@ void puf_init(Env* env, Dict* kwargs) {
     env->num_bots = (int)dict_get(kwargs, "num_bots");
     env->bot_policy = (int)dict_get(kwargs, "bot_policy");
     env->max_plies = (int)dict_get(kwargs, "max_plies");
+    env->random_opponent_percent = dict_find(kwargs, "random_opponent_percent")
+        ? dict_get(kwargs, "random_opponent_percent") : 0;
+    assert(isfinite(env->random_opponent_percent) && env->random_opponent_percent >= 0
+        && env->random_opponent_percent <= 1);
     assert((env->num_agents == 2 && env->num_bots == 0)
         || (env->num_agents == 1 && env->num_bots == 1));
     assert(env->max_plies > 0 && env->max_plies <= DC_MAX_PLIES);

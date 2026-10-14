@@ -122,3 +122,8 @@ float env_terminal(Fixture* fx, int player) { return fx->terminals[player]; }
 int env_ply(Fixture* fx) { return fx->env.game.board.ply; }
 float env_invalids(Fixture* fx) { return fx->env.log.invalids; }
 void env_reset(Fixture* fx) { puf_reset(&fx->env); }
+void env_random_opponents(Fixture* fx, float percent) {
+    fx->env.random_opponent_percent = percent;
+    fx->env.bot_policy = 1;
+}
+int env_has_random_opponent(Fixture* fx) { return fx->env.num_bots; }

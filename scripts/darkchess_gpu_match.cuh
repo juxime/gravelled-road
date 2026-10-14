@@ -7,8 +7,9 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
         Opponent opponent, int games, int seed, float coefficient, int max_plies) {
     int batch = games < 256 ? games : 256;
     DCGpuPolicy a(candidate, hidden, layers, batch);
-    DCGpuPolicy b(opponent.path, opponent.hidden, opponent.layers, batch);
-    DCGpuPolicy* policies[2] = {&a, &b};
+    DCGpuPolicy* b = opponent.random ? nullptr
+        : new DCGpuPolicy(opponent.path, opponent.hidden, opponent.layers, batch);
+    DCGpuPolicy* policies[2] = {&a, b};
     struct Lane {
         Env env = {};
         float observations[2][DC_LEGACY_OBS_SIZE] = {}, actions[2] = {}, rewards[2] = {}, terminals[2] = {};
@@ -20,7 +21,7 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
     DCLeagueOpponentResult result = {};
     for (int start = 0; start < games; start += batch) {
         int count = games - start < batch ? games - start : batch;
-        a.reset(); b.reset();
+        a.reset(); if (b) b->reset();
         for (int i = 0; i < count; i++) {
             Lane& lane = lanes[i];
             lane = Lane{};
@@ -38,6 +39,7 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
                 agent.action_mask = lane.masks[side];
             }
             puf_reset(&lane.env);
+            lane.env.num_bots = opponent.random;
             int game = start + i;
             lane.env.agent_color[0] = game % 2 ? -1 : 1;
             lane.env.agent_color[1] = -lane.env.agent_color[0];
@@ -46,11 +48,13 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
                 ^ ((uint64_t)(game / 2 + 1) * UINT64_C(0x9e3779b97f4a7c15));
             for (int side = 0; side < 2; side++) lane.rng[side] = paired
                 ^ (lane.env.agent_color[side] == 1 ? UINT64_C(0xa17ce54375b9812f) : UINT64_C(0x721c932aad587eff));
+            if (opponent.random) lane.env.random_state = lane.rng[1];
         }
         int remaining = count;
         for (int ply = 0; remaining && ply < max_plies; ply++) {
             // Advance BOTH memories on every ply, including the non-moving side.
             for (int side = 0; side < 2; side++) {
+                if (!policies[side]) continue;
                 DCGpuPolicy& policy = *policies[side];
                 for (int i = 0; i < count; i++) if (!lanes[i].done)
                     memcpy(policy.host_input.data() + (size_t)i * policy.observations,
@@ -80,5 +84,6 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
         }
         assert(remaining == 0 && "GPU evaluation did not finish every game");
     }
+    delete b;
     return result;
 }
