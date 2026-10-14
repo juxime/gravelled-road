@@ -28,6 +28,8 @@ typedef struct Agent {
     float* rewards;
     float* terminals;
     unsigned char* action_mask;
+    // Optional training-only supervision. Never concatenated to observations.
+    unsigned char* auxiliary_targets;
     int policy;
 } Agent;
 

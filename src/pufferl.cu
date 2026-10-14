@@ -261,6 +261,9 @@ void alloc_register(Allocator* a, Long* t) {
 void alloc_register(Allocator* a, Int* t) {
     _alloc_register(a, (void**)&t->data, t->shape, sizeof(int));
 }
+void alloc_register(Allocator* a, Byte* t) {
+    _alloc_register(a, (void**)&t->data, t->shape, sizeof(unsigned char));
+}
 
 void alloc_create(Allocator* alloc) {
     assert(cudaMalloc(&alloc->mem, alloc->total_bytes) == cudaSuccess
@@ -300,6 +303,9 @@ __device__ __forceinline__ void block_reduce_sum(
 // Algo + sweeps only depend on basic tensor types and utilities
 #include "algo.cu"
 #include "protein.cu"
+#ifdef PUFFER_DARKCHESS
+#include "board_reconstruction.cu"
+#endif
 
 typedef struct {
     int horizon;
@@ -323,6 +329,9 @@ typedef struct {
     bool power_law_entropy;
     bool teacher_enabled;
     float teacher_coef0, teacher_alpha;
+    bool reconstruction_enabled;
+    float reconstruction_lambda;
+    int reconstruction_load; // 0 auto, 1 fresh, 2 required
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
     float gamma;
@@ -368,13 +377,15 @@ struct RolloutBuf {
     Prec terminals;
     Prec action_mask;   // (horizon, agents, mask_size)
     Prec teacher_probs; // optional frozen-teacher targets, same layout as mask
+    Byte auxiliary_targets; // privileged training labels; NEVER network inputs
 };
 
 // Buffers are initialized as raw structs with only shape information.
 // alloc_register stores the shape and data pointer.
 // Memory is only allocated after all buffers are registered.
 void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
-        int T, int B, int input_size, int num_atns, int mask_size, bool teacher = false) {
+        int T, int B, int input_size, int num_atns, int mask_size, bool teacher = false,
+        int auxiliary_size = 0) {
     memset(bufs, 0, sizeof(*bufs));
     bufs->observations = {.shape = {T, B, input_size}};
     bufs->actions      = {.shape = {T, B, num_atns}};
@@ -394,6 +405,10 @@ void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
     if (teacher) {
         bufs->teacher_probs = {.shape = {T, B, mask_size}};
         alloc_register(alloc, &bufs->teacher_probs);
+    }
+    if (auxiliary_size) {
+        bufs->auxiliary_targets = {.shape = {T, B, auxiliary_size}};
+        alloc_register(alloc, &bufs->auxiliary_targets);
     }
 }
 
@@ -430,6 +445,11 @@ RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
     view.action_mask  = puf_time_view(base->action_mask,  start_t, T);
     if (base->teacher_probs.data)
         view.teacher_probs = puf_time_view(base->teacher_probs, start_t, T);
+    if (base->auxiliary_targets.data) {
+        long B = base->auxiliary_targets.shape[1], C = base->auxiliary_targets.shape[2];
+        view.auxiliary_targets = {.data = base->auxiliary_targets.data + start_t * B * C,
+                                 .shape = {T, B, C}};
+    }
     return view;
 }
 
@@ -452,6 +472,7 @@ struct VecEnv {
     float* rewards;
     float* terminals;
     unsigned char* action_mask;
+    unsigned char* auxiliary_targets;
     int* worker_state;
     int shutdown;
     pthread_t* threads;
@@ -467,6 +488,7 @@ struct EnvBuf {
     Float rewards;    // (total_agents,)
     Float terminals;  // (total_agents,)
     Byte action_mask; // (total_agents, mask_size); always allocated
+    Byte auxiliary_targets; // optional, kept separate from obs and forward inputs
 };
 
 // Owned runnable policy instance. policies[0] is trainable; policies[i>0] are
@@ -482,6 +504,7 @@ typedef struct {
     Allocator activ_alloc;
     Prec param;
     Float master_weights;
+    long policy_elems; // exported policy prefix; optional train-only head follows
     Prec* buffer_states;    // [num_buffers]
     Activations* buf_acts;  // [num_buffers]
 } Policy;
@@ -544,6 +567,9 @@ typedef struct PuffeRL {
     int num_policies;
     Policy teacher;          // separate frozen policy, never an optimizer target
     uint64_t teacher_initial_hash;
+#ifdef PUFFER_DARKCHESS
+    BoardReconstruction reconstruction;
+#endif
     long optimizer_updates;
     Weights actor_weights; // async rollout snapshot of policies[0]; unused when async=0
     Activations train_activs;
@@ -823,6 +849,15 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
     ObsTensor* obs_env = &env->obs;
     int n = block_size * obs_env->shape[1];
     Prec obs_dst = puf_slice(rollouts.observations, t, start, block_size);
+#ifdef PUFFER_DARKCHESS
+    if (hypers->reconstruction_enabled) {
+        // This snapshot is taken at exactly the same pre-action instant as obs.
+        cudaMemcpyAsync(rollouts.auxiliary_targets.data
+                + ((long)t * hypers->total_agents + start) * DC_RECON_SQUARES,
+            env->auxiliary_targets.data + (long)start * DC_RECON_SQUARES,
+            (long)block_size * DC_RECON_SQUARES, cudaMemcpyDeviceToDevice, stream);
+    }
+#endif
     // Env obs -> rollout: D2D if same type, else cast (float/uchar → precision_t).
     if (sizeof(obs_t) == sizeof(precision_t)) {
         cudaMemcpyAsync(obs_dst.data,
@@ -1068,6 +1103,11 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
     cudaHostAlloc((void**)&vec->terminals, total_agents * sizeof(float),
         cudaHostAllocPortable);
     cudaHostAlloc((void**)&vec->action_mask, mask_bytes, cudaHostAllocPortable);
+#ifdef PUFFER_DARKCHESS
+    if (p->hypers.reconstruction_enabled)
+        cudaHostAlloc((void**)&vec->auxiliary_targets,
+            (long)total_agents * DC_RECON_SQUARES, cudaHostAllocPortable);
+#endif
     memset(vec->action_mask, 1, mask_bytes);
 
     float frozen_pct = dict_get(vk, "hist_policy_percent");
@@ -1133,6 +1173,10 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
                 a->rewards = vec->rewards + phys;
                 a->terminals = vec->terminals + phys;
                 a->action_mask = vec->action_mask + (size_t)phys * vec->mask_size;
+#ifdef PUFFER_DARKCHESS
+                if (vec->auxiliary_targets)
+                    a->auxiliary_targets = vec->auxiliary_targets + (long)phys * DC_RECON_SQUARES;
+#endif
             }
             eptr->tag = tag;
             eptr->boundary_reached = 0;
@@ -1156,6 +1200,12 @@ static void cpu_upload(PuffeRL* p, int start, int n, cudaStream_t stream) {
     cudaMemcpyAsync(e->action_mask.data + (size_t)start * mask,
         v->action_mask + (size_t)start * mask,
         n * mask * sizeof(unsigned char), cudaMemcpyHostToDevice, stream);
+#ifdef PUFFER_DARKCHESS
+    if (e->auxiliary_targets.data)
+        cudaMemcpyAsync(e->auxiliary_targets.data + (long)start * DC_RECON_SQUARES,
+            v->auxiliary_targets + (long)start * DC_RECON_SQUARES,
+            (long)n * DC_RECON_SQUARES, cudaMemcpyHostToDevice, stream);
+#endif
 }
 
 // CPU worker handshake. Atomic on worker_state[]; calloc leaves BUF_STARTING.
@@ -1545,6 +1595,11 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         transpose_102<<<grid_size((int64_t)T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
             rollouts->teacher_probs.data, src.teacher_probs.data, T, B, mask_c);
     }
+#ifdef PUFFER_DARKCHESS
+    if (hypers->reconstruction_enabled)
+        reconstruction_transpose<<<grid_size((int64_t)T * B * DC_RECON_SQUARES), 256, 0, stream>>>(
+            rollouts->auxiliary_targets.data, src.auxiliary_targets.data, T, B);
+#endif
     assert(cudaGetLastError() == cudaSuccess && "Rollout transpose launch failed");
 
     clamp_precision_kernel<<<grid_size(
@@ -1615,8 +1670,19 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         Float grad_logstd = pufferl->is_continuous
             ? pufferl->ppo_bufs.grad_logstd : Float();
         Float grad_values = pufferl->ppo_bufs.grad_values;
+        Prec reconstruction_gradient = {};
+#ifdef PUFFER_DARKCHESS
+        if (hypers->reconstruction_enabled) {
+            DecoderActivations* decoder = (DecoderActivations*)pufferl->train_activs.decoder;
+            reconstruction_gradient = reconstruction_backward(&pufferl->reconstruction,
+                decoder->saved_input,
+                rollouts->auxiliary_targets.data + (long)dest_off * T * DC_RECON_SQUARES,
+                hypers->reconstruction_lambda, pufferl->losses, stream,
+                pufferl->nccl_comm, hypers->world_size);
+        }
+#endif
         arch_backward(&primary->arch, primary->weights, pufferl->train_activs,
-            grad_logits, grad_logstd, grad_values, stream);
+            grad_logits, grad_logstd, grad_values, stream, reconstruction_gradient);
 
         if (pufferl->nccl_comm != NULL && hypers->world_size > 1) {
             ncclAllReduce(pufferl->grad.data, pufferl->grad.data,
@@ -1796,7 +1862,8 @@ const char* puf_checkpoint_path_key(Ini* ini, const char* key,
 
 void puf_save_weights(PuffeRL* p, const char* path) {
     Float mw = p->policies[0].master_weights;
-    int64_t nbytes = numel(mw.shape) * sizeof(float);
+    int64_t policy_elems = p->policies[0].policy_elems;
+    int64_t nbytes = policy_elems * sizeof(float);
     char* buf = (char*)malloc(nbytes);
     cudaMemcpy(buf, mw.data, nbytes, cudaMemcpyDeviceToHost);
     char tmp[4096];
@@ -1807,6 +1874,24 @@ void puf_save_weights(PuffeRL* p, const char* path) {
         && "failed to write weights");
     fclose(fp);
     free(buf);
+#ifdef PUFFER_DARKCHESS
+    if (p->hypers.reconstruction_enabled) {
+        char sidecar[4096], side_tmp[4096];
+        snprintf(sidecar, sizeof(sidecar), "%s.recon", path);
+        snprintf(side_tmp, sizeof(side_tmp), "%s.recon.tmp.%d", path, getpid());
+        uint32_t header[] = {DC_RECON_MAGIC, 1, (uint32_t)p->hypers.hidden_size, DC_RECON_OUTPUTS};
+        long count = numel(mw.shape) - policy_elems;
+        float* head = (float*)malloc(count * sizeof(float));
+        assert(cudaMemcpy(head, mw.data + policy_elems, count * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        FILE* out = fopen(side_tmp, "wb");
+        assert(out && fwrite(header, sizeof(header), 1, out) == 1);
+        assert(fwrite(head, sizeof(float), count, out) == (size_t)count);
+        assert(fflush(out) == 0 && fsync(fileno(out)) == 0 && fclose(out) == 0);
+        free(head);
+        assert(rename(side_tmp, sidecar) == 0);
+    }
+#endif
+    // Publish the base policy last, so a visible checkpoint always has its head.
     assert(rename(tmp, path) == 0 && "failed to publish weights");
 }
 
@@ -1831,8 +1916,39 @@ void puf_load_weights_into(Float dst, Prec params,
 void pufferl_load_policy(PuffeRL* pufferl, int i, const char* path) {
     assert(i >= 0 && i < pufferl->num_policies);
     Policy* pol = &pufferl->policies[i];
-    puf_load_weights_into(pol->master_weights, pol->param,
+    Float policy_weights = {.data = pol->master_weights.data, .shape = {pol->policy_elems}};
+    Prec policy_params = {.data = pol->param.data, .shape = {pol->policy_elems}};
+    puf_load_weights_into(policy_weights, policy_params,
         pufferl->default_stream, path);
+#ifdef PUFFER_DARKCHESS
+    if (i == 0 && pufferl->hypers.reconstruction_enabled && pufferl->hypers.reconstruction_load != 1) {
+        char sidecar[4096];
+        snprintf(sidecar, sizeof(sidecar), "%s.recon", path);
+        FILE* file = fopen(sidecar, "rb");
+        if (!file) {
+            assert(errno == ENOENT && pufferl->hypers.reconstruction_load != 2
+                && "Required reconstruction checkpoint is missing");
+            printf("No reconstruction sidecar; initializing a fresh auxiliary head\n");
+        } else {
+            uint32_t header[4];
+            assert(fread(header, sizeof(header), 1, file) == 1 && header[0] == DC_RECON_MAGIC
+                && header[1] == 1 && header[2] == (uint32_t)pufferl->hypers.hidden_size
+                && header[3] == DC_RECON_OUTPUTS && "Invalid reconstruction checkpoint header");
+            long count = numel(pol->master_weights.shape) - pol->policy_elems;
+            float* head = (float*)malloc(count * sizeof(float));
+            assert(fread(head, sizeof(float), count, file) == (size_t)count && fgetc(file) == EOF
+                && "Incorrect reconstruction checkpoint size");
+            for (long k = 0; k < count; k++) assert(isfinite(head[k]));
+            fclose(file);
+            assert(cudaMemcpy(pol->master_weights.data + pol->policy_elems, head,
+                count * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+            free(head);
+            if (USE_BF16)
+                cast<<<grid_size(count), BLOCK_SIZE, 0, pufferl->default_stream>>>(
+                    pol->param.data + pol->policy_elems, pol->master_weights.data + pol->policy_elems, count);
+        }
+    }
+#endif
     cudaDeviceSynchronize();
 }
 
@@ -1887,6 +2003,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .teacher_enabled = puf_ini_get(ini, "teacher", "enabled") != 0,
         .teacher_coef0 = puf_ini_get(ini, "train", "teacher_coef0"),
         .teacher_alpha = puf_ini_get(ini, "train", "teacher_alpha"),
+        .reconstruction_enabled = puf_ini_get(ini, "auxiliary", "board_reconstruction") != 0,
+        .reconstruction_lambda = puf_ini_get(ini, "train", "reconstruction_lambda"),
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
         .gamma = puf_ini_get(ini, "train", "gamma"),
@@ -1904,6 +2022,11 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .num_threads = puf_ini_get(ini, "vec", "num_threads"),
         .seed = puf_ini_get(ini, "base", "seed"),
     };
+    const char* reconstruction_load = puf_ini_get_str(ini, "auxiliary", "head_load");
+    assert(!strcmp(reconstruction_load, "auto") || !strcmp(reconstruction_load, "fresh")
+        || !strcmp(reconstruction_load, "required"));
+    hypers.reconstruction_load = !strcmp(reconstruction_load, "fresh") ? 1
+        : !strcmp(reconstruction_load, "required") ? 2 : 0;
     Dict vec_kwargs = {0};
     dict_copy(&vec_kwargs, puf_ini_section(ini, "vec", 0));
     Dict* env_kwargs = puf_ini_section(ini, "env", 0);
@@ -1962,6 +2085,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     assert(!(n_cont > 0 && n_disc > 0)
         && "mixed continuous/discrete action spaces not supported");
     bool is_continuous = n_cont > 0;
+    assert(isfinite(hypers.reconstruction_lambda) && hypers.reconstruction_lambda >= 0);
+#ifndef PUFFER_DARKCHESS
+    assert(!hypers.reconstruction_enabled && "Board reconstruction requires Darkchess");
+#endif
     assert(!hypers.teacher_enabled || (!is_continuous && NUM_ATNS == 1
         && isfinite(hypers.teacher_coef0) && hypers.teacher_coef0 >= 0
         && isfinite(hypers.teacher_alpha) && hypers.teacher_alpha >= 0));
@@ -1990,6 +2117,12 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     cudaMemset(env->rewards.data, 0, total_agents * sizeof(float));
     cudaMemset(env->terminals.data, 0, total_agents * sizeof(float));
     cudaMemset(env->action_mask.data, 1, mask_bytes);
+#ifdef PUFFER_DARKCHESS
+    if (hypers.reconstruction_enabled) {
+        env->auxiliary_targets = {.shape = {total_agents, DC_RECON_SQUARES}};
+        cudaMalloc((void**)&env->auxiliary_targets.data, (long)total_agents * DC_RECON_SQUARES);
+    }
+#endif
 
     env_setup(pufferl, vec, &vec_kwargs, env_kwargs);
     pufferl->vec = vec;
@@ -2049,6 +2182,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         pol->arch = build_arch(input_size, h, L,
             decoder_output_size, is_continuous, hypers.horizon);
         pol->weights = weights_create(&pol->arch, &pol->params_alloc);
+        pol->policy_elems = pol->params_alloc.total_elems;
         Allocator* aalloc = pol->frozen ? &pol->activ_alloc : acts;
         pol->buf_acts = (Activations*)calloc(
             1, num_buffers * sizeof(Activations));
@@ -2089,13 +2223,20 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     }
     pufferl->train_activs = arch_reg_train(
         &primary->arch, primary->weights, acts, grads, B_TT);
+#ifdef PUFFER_DARKCHESS
+    if (hypers.reconstruction_enabled)
+        reconstruction_register(&pufferl->reconstruction, &primary->params_alloc,
+            grads, acts, hidden_size, B_TT);
+#endif
 
     // Async is Cleanba 2-slot only (lag 1). Sync uses a single slot.
     int async_slots = hypers.async ? 2 : 1;
     pufferl->async_num_slots = async_slots;
     int rollout_horizon = async_slots * horizon;
+    int auxiliary_size = hypers.reconstruction_enabled ? 64 : 0;
     register_rollout_buffers(&pufferl->rollouts,
-        acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n, hypers.teacher_enabled);
+        acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n, hypers.teacher_enabled,
+        auxiliary_size);
     // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
     if (!hypers.reset_every_horizon) {
         pufferl->rollouts.initial_states = {
@@ -2104,7 +2245,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     }
     register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
     register_rollout_buffers(&pufferl->train_rollouts,
-        acts, total_agents, horizon, input_size, num_action_heads, act_n, hypers.teacher_enabled);
+        acts, total_agents, horizon, input_size, num_action_heads, act_n, hypers.teacher_enabled,
+        auxiliary_size);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, is_continuous);
     pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
@@ -2146,6 +2288,11 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     ulong init_seed = hypers.seed;
     weights_init(&primary->arch,
         primary->weights, &init_seed, pufferl->default_stream);
+#ifdef PUFFER_DARKCHESS
+    if (hypers.reconstruction_enabled)
+        puf_kaiming_init(&pufferl->reconstruction.weight, 1.0f,
+            init_seed++, pufferl->default_stream);
+#endif
     // Primary: cast param→master now. Frozen: load later via pufferl_load_policy.
     for (int b = 0; b < pufferl->num_policies; b++) {
         Policy* pol = &pufferl->policies[b];
@@ -2169,7 +2316,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         pufferl->teacher_initial_hash = policy_parameter_hash(teacher);
     }
     if (hypers.async) {
-        puf_copy(&pufferl->actor_param, &primary->param, pufferl->default_stream);
+        Prec policy_params = {.data = primary->param.data, .shape = {primary->policy_elems}};
+        puf_copy(&pufferl->actor_param, &policy_params, pufferl->default_stream);
         cudaStreamSynchronize(pufferl->default_stream);
     }
 
@@ -2599,7 +2747,7 @@ double rollout_start(PuffeRL* p, int slot) {
     p->write_slot = slot;
     if (p->hypers.async) {
         Prec* param = &p->policies[0].param;
-        int64_t n = numel(param->shape);
+        int64_t n = numel(p->actor_param.shape);
         cudaMemcpyAsync(p->actor_param.data, param->data,
             n * sizeof(precision_t), cudaMemcpyDeviceToDevice, p->default_stream);
         cudaStreamSynchronize(p->default_stream);
@@ -3372,12 +3520,14 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     const char* initial_model = puf_checkpoint_path_key(ini, "load_model_path", initial_path, sizeof(initial_path));
     if (initial_model) {
         struct stat st;
-        long expected = numel(pufferl->policies[0].master_weights.shape) * sizeof(float);
+        long expected = pufferl->policies[0].policy_elems * sizeof(float);
         assert(stat(initial_model, &st) == 0 && st.st_size == expected
             && "Initial training checkpoint must exactly match the policy architecture");
         pufferl_load_policy(pufferl, 0, initial_model);
         if (pufferl->hypers.async) {
-            puf_copy(&pufferl->actor_param, &pufferl->policies[0].param, pufferl->default_stream);
+            Prec policy_params = {.data = pufferl->policies[0].param.data,
+                                  .shape = {pufferl->policies[0].policy_elems}};
+            puf_copy(&pufferl->actor_param, &policy_params, pufferl->default_stream);
             cudaStreamSynchronize(pufferl->default_stream);
         }
         printf("training initialized from %s; optimizer state starts fresh\n", initial_model);
@@ -3556,6 +3706,27 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             // diagnostic for qualification and inspection of the tuned penalty.
             dict_set(&new_log, "train/teacher_kl", losses_host[LOSS_TEACHER_KL] * inv_n);
         }
+#ifdef PUFFER_DARKCHESS
+        if (pufferl->hypers.reconstruction_enabled) {
+            float stats[RECON_STATS];
+            cudaMemcpy(stats, pufferl->reconstruction.stats.data, sizeof(stats), cudaMemcpyDeviceToHost);
+            double hidden = stats[RECON_HIDDEN], pieces = stats[RECON_PIECES];
+            double ce = hidden > 0 ? stats[RECON_CE] / hidden : 0;
+            double recall = pieces > 0 ? stats[RECON_TYPE_TP] / pieces : 0;
+            double occupancy = hidden > 0 ? stats[RECON_OCC_CORRECT] / hidden : 0;
+            dict_set(&new_log, "aux/board_reconstruction_loss", ce);
+            dict_set(&new_log, "aux/weighted_loss", stats[RECON_OBJECTIVE] * inv_n);
+            dict_set(&new_log, "aux/hidden_piece_recall", recall);
+            dict_set(&new_log, "aux/hidden_occupancy_recall", pieces > 0 ? stats[RECON_OCC_TP] / pieces : 0);
+            dict_set(&new_log, "aux/occupancy_accuracy", occupancy);
+            dict_set(&new_log, "aux/hidden_squares", hidden);
+            dict_set(&new_log, "aux/hidden_enemy_pieces", pieces);
+            dict_set(&new_log, "aux/lambda", pufferl->hypers.reconstruction_lambda);
+            printf("aux_reconstruction ce=%.6f piece_recall=%.4f occupancy_accuracy=%.4f hidden=%.0f pieces=%.0f\n",
+                ce, recall, occupancy, hidden, pieces);
+            cudaMemset(pufferl->reconstruction.stats.data, 0, sizeof(stats));
+        }
+#endif
         cudaMemset(pufferl->losses, 0, NUM_LOSSES * sizeof(float));
 
         log_util(pufferl, &new_log);

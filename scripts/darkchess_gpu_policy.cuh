@@ -119,6 +119,14 @@ public:
         dc_cuda_check(cudaMemcpy(host_logits.data(), logits, host_logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
     }
 
+    // Optional diagnostic readback. True-board labels never enter this method
+    // or forward(); it exposes only the final recurrent policy features.
+    std::vector<float> features() const {
+        std::vector<float> host((size_t)batch * hidden);
+        dc_cuda_check(cudaMemcpy(host.data(), output, host.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        return host;
+    }
+
     ~DCGpuPolicy() {
         cublasDestroy(blas);
         cudaFree(logits); cudaFree(output); cudaFree(carry); cudaFree(projected);

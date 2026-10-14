@@ -1,6 +1,122 @@
 **PufferLib: Darkchess self-play and paragon cycles**
 
-This is a Git-backed fork of [PufferAI/PufferLib](https://github.com/PufferAI/PufferLib), based on upstream commit `6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2` on `5.0`. The local branch is `darkchess/paragon-cycles`; the `upstream` remote retains PufferLib's history. [UPSTREAM.json](UPSTREAM.json) records the source provenance. Generated models, logs, reports, dependencies, and arena credentials are excluded from Git.
+**Board-reconstruction experiment**
+
+This worktree adds an optional auxiliary head to the existing recurrent PPO
+agent. The current league in the parent workspace continues using its original
+binary. Reconstruction is **off by default**.
+
+The head is a linear classifier with bias on the final MinGRU features, producing
+64 independent seven-class distributions: empty, enemy pawn, knight, bishop,
+rook, queen, king. The 899 policy inputs and the policy/value decoder are unchanged.
+Ground truth travels in a separate byte buffer; visible squares carry ignore
+label 255. Targets use exactly the observation's player-relative rank orientation
+and are recorded at the same pre-action instant, including across same-step resets
+and both async rollout slots. Neither labels nor predictions feed the policy.
+
+```text
+objective = PPO_objective + reconstruction_lambda * mean_hidden_square_cross_entropy
+```
+
+The head gradient is added to PPO's feature gradient **before** recurrent
+backpropagation. The existing sequence minibatches, initial states, terminal
+masking, recurrent carry, optimizer, clipping and distributed gradient reduction
+are retained. Only learner rows receive auxiliary gradients. Supervision includes
+inactive-player observations because the recurrent policy observes every ply.
+There is no class reweighting; the loss is normalized by the number of hidden
+squares, with zero loss for a batch containing none. Distributed normalization
+uses the total hidden-square count across ranks.
+
+Enable it with the existing native trainer:
+
+```bash
+./build/puffer_darkchess train \
+  --auxiliary.board_reconstruction=1 --train.reconstruction_lambda=0.1 \
+  --base.run_id=aux_lambda_01 \
+  --base.log_dir=logs/aux_lambda_01 --base.checkpoint_dir=checkpoints/aux_lambda_01
+```
+
+For the original PPO control, use `--auxiliary.board_reconstruction=0`. An enabled
+head with `--train.reconstruction_lambda=0` is also supported; GPU regression tests
+verify identical base policy checkpoints to disabled-head PPO for the tested run.
+
+Base `.bin` checkpoints retain the existing policy-only FP32 format, so historical
+opponents, GPU/CPU match runners and arena policy export still consume them.
+The trainable reconstruction weights and bias are saved atomically alongside each
+checkpoint as `.bin.recon`, with a versioned header. `auxiliary.head_load` accepts
+`auto` (restore if present), `fresh` (reinitialize for a controlled experiment), or
+`required` (reject missing/incompatible heads). Old policy checkpoints can thus
+warm-start an enabled experiment. Keep both files to resume its auxiliary head.
+As before, process restarts restore weights rather than optimizer moments.
+
+The existing checkpoint league also accepts `--reconstruction-lambda=VALUE`.
+Supply a **separate** `--state` directory per experiment; changing lambda in an
+existing registry is rejected. Promoted bots retain their read-only reconstruction
+sidecars, while ordinary snapshot pruning removes the matching sidecar too.
+
+Training artifacts log:
+
+- `aux/board_reconstruction_loss`: unweighted mean hidden-square cross-entropy.
+- `aux/weighted_loss` and `aux/lambda`: the objective contribution and coefficient.
+- `aux/hidden_piece_recall`: correct seven-way piece predictions / actual hidden
+  enemy pieces. Wrong piece types and predictions of empty count as misses.
+- `aux/hidden_occupancy_recall`: hidden enemy squares with `P(enemy) >= 0.5` / actual
+  hidden enemy pieces, independent of piece type.
+- `aux/occupancy_accuracy`: correct occupied/empty decisions on all hidden squares.
+- `aux/hidden_squares` and `aux/hidden_enemy_pieces`: metric denominators. A metric
+  with zero eligible samples is logged as zero; inspect its count before comparing.
+
+These are training-minibatch diagnostics, not held-out reconstruction accuracy.
+Occupancy accuracy alone can favor an empty-board predictor, so compare loss and
+recall too. Muon normalizes matrix updates: lambda controls the shared
+PPO/auxiliary gradient mixture, not a proportional learning-rate change for the
+standalone head. Whether the auxiliary task improves playing strength requires
+win-rate comparisons at matched training budgets.
+
+For later **lambda-only** Protein tuning, explicitly freeze the other enabled
+search dimensions and keep the same starting policy, head initialization, seeds
+and evaluation opponents across trials:
+
+```bash
+./build/puffer_darkchess sweep \
+  --auxiliary.board_reconstruction=1 --auxiliary.head_load=fresh \
+  --sweep.train.reconstruction_lambda.enabled=1 \
+  --sweep.train.total_timesteps.enabled=0 --sweep.train.learning_rate.enabled=0 \
+  --sweep.train.gae_lambda.enabled=0 --sweep.train.beta0.enabled=0 \
+  --sweep.train.beta_alpha.enabled=0 \
+  --base.log_dir=logs/aux_lambda_sweep --base.checkpoint_dir=checkpoints/aux_lambda_sweep
+```
+
+The configurable log-scale lambda bounds default to `0.0001..1`; these are search
+bounds, not a claim of an optimal range. Run lambda zero as a separate control.
+Sweep resume checks reject incompatible auxiliary settings and fixed lambdas.
+Use a fixed evaluation pool when comparing trials; adaptive league pools change
+the difficulty and must not be treated as one common evaluation target.
+
+Record a game and open its portable HTML replay:
+
+```bash
+python3 scripts/record_darkchess_reconstruction.py PATH/TO/CHECKPOINT.bin \
+  --opponent uniform_random --color white --output reports/reconstruction-replay.html
+```
+
+The command infers the learner dimensions, loads its `.recon` sidecar, and records
+both recurrent memories advancing every ply. Use a frozen neural checkpoint as
+`--opponent` and supply `--opponent-hidden` / `--opponent-layers` for a different
+architecture. The replay compares **observed / predicted / actual** boards, with
+a ply slider, playback, per-square class probabilities, hidden-square metrics and
+an optional prediction-error overlay. Actual board data is read only for recording
+and diagnostics after the policy's forward pass. No external service is required.
+
+Focused checks (inside an allocated GPU for the last two commands):
+
+```bash
+python3 -m unittest tests.test_board_reconstruction
+./build/test_board_reconstruction_cuda
+PUFFER_CUDA_TESTS=1 python3 -m unittest tests.test_board_reconstruction_integration
+```
+
+This is a Git-backed fork of [PufferAI/PufferLib](https://github.com/PufferAI/PufferLib), based on upstream commit `6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2` on `5.0`. The `upstream` remote retains PufferLib's history. [UPSTREAM.json](UPSTREAM.json) records the source provenance. Generated models, logs, reports, dependencies, and arena credentials are excluded from Git.
 
 **Continuing checkpoint league**
 

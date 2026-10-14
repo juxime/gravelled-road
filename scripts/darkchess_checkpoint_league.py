@@ -155,6 +155,16 @@ def freeze(folder, state, weights, report, confirmation):
             os.fsync(stream.fileno())
         temporary.chmod(0o444)
         temporary.replace(destination)
+    head = Path(str(weights) + ".recon")
+    if head.exists():
+        frozen_head = Path(str(destination) + ".recon")
+        if frozen_head.exists() and digest(frozen_head) != digest(head):
+            raise ValueError("Frozen reconstruction head changed")
+        if not frozen_head.exists():
+            temporary = Path(str(frozen_head) + ".tmp")
+            shutil.copyfile(head, temporary)
+            temporary.chmod(0o444)
+            temporary.replace(frozen_head)
     bot = {"id": bot_id, "weights": str(destination), "sha256": sha, "created_at": now(),
            "source": str(weights), "total_steps": state["total_steps"],
            "qualification": report, "confirmation": confirmation}
@@ -203,6 +213,9 @@ def checkpoint(args):
                            key=lambda p: p.stat().st_mtime_ns, reverse=True)
         for old in snapshots[2:]:
             if old.resolve() != args.weights.resolve():
+                head = Path(str(old) + ".recon")
+                if head.exists():
+                    head.unlink()
                 old.unlink()
     return 0
 
@@ -223,6 +236,8 @@ def train_command(folder, state, steps):
         "vec.league_layout": int(bool(state["archive"])),
         "policy.hidden_size": state["hidden"], "policy.num_layers": state["layers"],
         "train.gpus": 1, "train.total_timesteps": steps, "train.horizon": 64,
+        "auxiliary.board_reconstruction": state.get("reconstruction_enabled", 0),
+        "train.reconstruction_lambda": state.get("reconstruction_lambda", 0),
         "train.minibatch_size": 32768, "train.learning_rate": 0.0003,
         "train.anneal_lr": 0, "train.gamma": 1, "train.gae_lambda": 0.95,
         "train.entropy_schedule": "power_law", "train.beta0": 0.02, "train.beta_alpha": 0.5,
@@ -244,9 +259,15 @@ def run(args):
                          "probe_games": 256, "confirmation_games": 1024, "archive": [], "pool": [],
                          "pool_seed": 73, "checks": 0, "runs": 0,
                          "total_steps": args.initial_steps, "run_base_steps": args.initial_steps,
-                         "latest_weights": str(args.initial_weights.resolve())}
+                         "latest_weights": str(args.initial_weights.resolve()),
+                         "reconstruction_enabled": int(args.reconstruction_lambda is not None),
+                         "reconstruction_lambda": args.reconstruction_lambda or 0}
                 save(folder, state)
             state = load(folder)
+            if args.reconstruction_lambda is not None and (
+                    not state.get("reconstruction_enabled", 0)
+                    or state.get("reconstruction_lambda") != args.reconstruction_lambda):
+                raise ValueError("Use a separate league state for a different reconstruction lambda")
             if (folder / "STOP").exists():
                 return 0
             if not state["archive"]:
@@ -287,9 +308,13 @@ def main():
     parser.add_argument("--initial-steps", type=int, default=99614720)
     parser.add_argument("--steps", type=int, default=1000000000000)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--reconstruction-lambda", type=float,
+                        help="Enable reconstruction (including a lambda=0 control); use separate --state directories")
     args = parser.parse_args()
     if args.steps < 524288 or args.step < 0 or args.initial_steps < 0:
         parser.error("Invalid training step count")
+    if args.reconstruction_lambda is not None and not 0 <= args.reconstruction_lambda < float("inf"):
+        parser.error("Reconstruction lambda must be finite and nonnegative")
     if args.command == "checkpoint" and args.weights is None:
         parser.error("checkpoint requires --weights")
     return checkpoint(args) if args.command == "checkpoint" else run(args)

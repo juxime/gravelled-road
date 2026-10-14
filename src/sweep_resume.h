@@ -40,6 +40,22 @@ static int sweep_history_read(Ini* old, Ini* current, SweepParam* params,
     int use_teacher = teacher && teacher->value != 0;
     int used_teacher = old_teacher && old_teacher->value != 0;
     if (use_teacher != used_teacher) return -1;
+    DictItem* reconstruction = sweep_find(current, "auxiliary", "board_reconstruction");
+    DictItem* old_reconstruction = sweep_find(old, "auxiliary", "board_reconstruction");
+    int use_reconstruction = reconstruction && reconstruction->value != 0;
+    if (use_reconstruction != (old_reconstruction && old_reconstruction->value != 0)) return -1;
+    if (use_reconstruction) {
+        int tuning_lambda = 0;
+        for (int p = 0; p < count; p++)
+            tuning_lambda |= !strcmp(params[p].section, "train")
+                && !strcmp(params[p].key, "reconstruction_lambda");
+        DictItem* a = sweep_find(old, "train", "reconstruction_lambda");
+        DictItem* b = sweep_find(current, "train", "reconstruction_lambda");
+        if (!a || !b || (!tuning_lambda && a->value != b->value)) return -1;
+        a = sweep_find(old, "auxiliary", "head_load");
+        b = sweep_find(current, "auxiliary", "head_load");
+        if (!a || !b || !a->str || !b->str || strcmp(a->str, b->str)) return -1;
+    }
     if (use_teacher) {
         const char* fields[] = {"model_path", "weights_sha256", "hidden_size", "num_layers"};
         for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {

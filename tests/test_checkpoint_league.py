@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -60,6 +61,8 @@ class CheckpointLeagueTests(unittest.TestCase):
             folder = Path(tmp)
             weights = folder / "candidate.bin"
             weights.write_bytes(b"frozen test weights")
+            head = Path(str(weights) + ".recon")
+            head.write_bytes(b"matching reconstruction head")
             report = {"games_per_opponent": 100, "opponents": [match()],
                       "sha256": league.digest(weights), "pool_id": "pool", "seed": 73}
             confirmation = dict(report, seed=74)
@@ -71,6 +74,9 @@ class CheckpointLeagueTests(unittest.TestCase):
             self.assertEqual(bot["id"], "b0000")
             self.assertEqual(Path(bot["weights"]).read_bytes(), weights.read_bytes())
             self.assertEqual(Path(bot["weights"]).stat().st_mode & 0o222, 0)
+            frozen_head = Path(bot["weights"] + ".recon")
+            self.assertEqual(frozen_head.read_bytes(), head.read_bytes())
+            self.assertEqual(frozen_head.stat().st_mode & 0o222, 0)
             self.assertEqual(state["pool"], ["b0000"])
             with self.assertRaises(ValueError):
                 league.freeze(folder, state, weights, report, confirmation)
@@ -94,6 +100,29 @@ class CheckpointLeagueTests(unittest.TestCase):
         self.assertIn("--selfplay.opp_timeout_steps=0", command)
         self.assertIn("--env.random_opponent_percent=0.1", command)
         self.assertIn("--base.async=0", command)
+        self.assertIn("--auxiliary.board_reconstruction=0", command)
+
+    def test_reconstruction_lambda_persists_and_cannot_change_within_a_league(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            weights = folder / "initial.bin"
+            weights.write_bytes(b"initial policy")
+            (folder / "STOP").touch()  # Exercise registry/resume without launching training.
+            args = SimpleNamespace(state=folder, initial_weights=weights,
+                                   initial_steps=0, reconstruction_lambda=0.1)
+            self.assertEqual(league.run(args), 0)
+            state = league.load(folder)
+            self.assertEqual(state["reconstruction_enabled"], 1)
+            self.assertEqual(state["reconstruction_lambda"], 0.1)
+            command = league.train_command(folder, state, 12582912)
+            self.assertIn("--auxiliary.board_reconstruction=1", command)
+            self.assertIn("--train.reconstruction_lambda=0.1", command)
+            args.reconstruction_lambda = 0.2
+            with self.assertRaisesRegex(ValueError, "separate league state"):
+                league.run(args)
+            args.reconstruction_lambda = None
+            self.assertEqual(league.run(args), 0)
+            self.assertEqual(league.load(folder)["reconstruction_lambda"], 0.1)
 
 
 if __name__ == "__main__":

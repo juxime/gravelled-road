@@ -1,5 +1,6 @@
 #pragma once
 #include "rules.h"
+#include "reconstruction.h"
 
 typedef float obs_t;
 #define PUF_HAS_BOT_POLICY
@@ -38,6 +39,8 @@ static void dc_write_observations(Env* env) {
         char view[65];
         dc_view(board, color, view);
         dc_encode_view(view, color, board->ply, 0, agent->observations);
+        if (agent->auxiliary_targets)
+            dc_reconstruction_targets(board, view, color, agent->auxiliary_targets);
         memset(agent->action_mask, 0, DC_ACTIONS);
         if (board->turn != color || board->done) {
             agent->action_mask[DC_NOOP] = 1;

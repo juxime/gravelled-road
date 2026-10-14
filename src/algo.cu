@@ -919,11 +919,16 @@ Prec arch_forward(Arch* p, Weights& w, Activations& activations,
 
 void arch_backward(Arch* p, Weights& w,
         Activations& activations, Float grad_logits,
-        Float grad_logstd, Float grad_value, cudaStream_t stream) {
+        Float grad_logstd, Float grad_value, cudaStream_t stream, Prec extra_grad = {}) {
     int B = grad_logits.shape[0], TT = grad_logits.shape[1];
     Prec grad_h = p->decoder.backward(w.decoder,
         activations.decoder, *puf_squeeze(&grad_logits, 0),
         grad_logstd, *puf_squeeze(&grad_value, 0), stream);
+    if (extra_grad.data) {
+        assert(numel(extra_grad.shape) == numel(grad_h.shape));
+        add_kernel<<<grid_size(numel(grad_h.shape)), BLOCK_SIZE, 0, stream>>>(
+            grad_h.data, extra_grad.data, numel(grad_h.shape));
+    }
     grad_h = p->network.backward(w.network,
         *puf_unsqueeze(&grad_h, 0, B, TT), activations.network, stream);
     p->encoder.backward(w.encoder, activations.encoder, grad_h, stream);

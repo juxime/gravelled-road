@@ -75,6 +75,7 @@ static int sample_action(const float* logits, const unsigned char* mask, uint64_
 
 #ifdef DC_GPU_EVAL
 #include "darkchess_gpu_match.cuh"
+#include "darkchess_reconstruction_record.cuh"
 #else
 static int policy_action(PufferNet* net, const float* observation,
         const unsigned char* mask, uint64_t* rng) {
@@ -143,6 +144,9 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
 #endif
 
 int main(int argc, char** argv) {
+#ifdef DC_GPU_EVAL
+    if (argc > 1 && !strcmp(argv[1], "record")) return record_reconstruction_game(argc, argv);
+#endif
     if (argc != 9 && argc != 10) {
         fprintf(stderr, "Usage: league_eval WEIGHTS HIDDEN LAYERS LEAGUE.ini GAMES SEED THREADS REPORT.json [RESULT_FD]\n");
         return 2;
