@@ -93,6 +93,32 @@ Sweep resume checks reject incompatible auxiliary settings and fixed lambdas.
 Use a fixed evaluation pool when comparing trials; adaptive league pools change
 the difficulty and must not be treated as one common evaluation target.
 
+For a bounded paired comparison, `scripts/tune_darkchess_reconstruction.py`
+snapshots the current league and starts every trial from its newest frozen bot.
+The default grid is lambda `0, 0.01, 0.1, 1`, seeds `73, 137`, and 25,165,824
+agent steps per trial (12,582,912 learner steps, since half the rows are frozen
+opponents). All other settings, policy weights, head initialization within each
+seed, and evaluation games are matched. The copied pool never receives promotions.
+This uses one GPU with a 45-minute wall-time cap; only final models are saved.
+
+```bash
+python3 scripts/tune_darkchess_reconstruction.py prepare \
+  --folder logs/reconstruction_lambda_pilot \
+  --registry /PATH/TO/ORIGINAL/WORKSPACE/logs/darkchess_checkpoint_league/registry.json
+OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python3 -u scripts/tune_darkchess_reconstruction.py run \
+  --folder logs/reconstruction_lambda_pilot
+```
+
+Each candidate plays 512 color-balanced games per fixed opponent, including
+uniform random. Selection uses mean **win rate against neural opponents**;
+random and worst-opponent results remain separate. The selected positive lambda
+and its zero controls are reevaluated using fresh game seeds on the same pool.
+`protocol.json` pins input hashes; `status.json`, `results.json`, and
+`comparison.csv` report progress, reconstruction metrics, paired seed differences,
+and final evaluations. Two seeds give a pilot comparison rather than strong
+evidence of a general playing-strength improvement.
+
 Record a game and open its portable HTML replay:
 
 ```bash
