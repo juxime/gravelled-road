@@ -18,6 +18,8 @@ typedef struct {
     int hidden, layers, random;
 } Opponent;
 
+static int dc_eval_visible_king_safety=0;
+
 static int number(const char* s, int lo, int hi) {
     char* end = NULL;
     errno = 0;
@@ -95,6 +97,7 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
     dict_set(&args, "num_agents", 2); dict_set(&args, "num_bots", 0);
     dict_set(&args, "bot_policy", 1); dict_set(&args, "max_plies", max_plies);
     dict_set(&args, "seed", seed); dict_set(&args, "entropy_min", coefficient);
+    dict_set(&args,"visible_king_safety",dc_eval_visible_king_safety);
     dict_set(&args, "entropy_max", coefficient);
     puf_init(&env, &args); dict_clear(&args);
     float observations[2][DC_LEGACY_OBS_SIZE] = {{0}}, actions[2], rewards[2], terminals[2];
@@ -160,6 +163,9 @@ int main(int argc, char** argv) {
     const char* id = puf_ini_get_str(&manifest, "league", "id");
     if (strlen(id) != 64 || strspn(id, "0123456789abcdef") != 64) return 2;
     float coefficient = puf_ini_get(&manifest, "league", "coefficient");
+    Dict* league_section=puf_ini_section(&manifest,"league",0);
+    dc_eval_visible_king_safety=dict_find(league_section,"visible_king_safety")
+        ?dict_get(league_section,"visible_king_safety")!=0:0;
     int max_plies = puf_ini_get(&manifest, "league", "max_plies");
     assert(coefficient > 0 && isfinite(coefficient) && max_plies > 0 && max_plies <= DC_MAX_PLIES);
     Opponent opponents[DC_LEAGUE_MAX] = {0};

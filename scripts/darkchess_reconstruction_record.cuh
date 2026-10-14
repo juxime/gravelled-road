@@ -2,7 +2,7 @@
 
 // One recorded game; every frame describes the board BEFORE its chosen action.
 static int record_reconstruction_game(int argc, char** argv) {
-    if (argc != 13) {
+    if (argc != 13 && argc != 14) {
         fprintf(stderr, "Usage: gpu_eval record MODEL HEAD H L OPPONENT OH OL SEED white|black MAX_PLIES OUT.json\n");
         return 2;
     }
@@ -29,6 +29,7 @@ static int record_reconstruction_game(int argc, char** argv) {
     dict_set(&args, "num_agents", 2); dict_set(&args, "num_bots", 0);
     dict_set(&args, "bot_policy", 1); dict_set(&args, "max_plies", max_plies);
     dict_set(&args, "seed", seed);
+    dict_set(&args,"visible_king_safety",argc==14?number(argv[13],0,1):0);
     puf_init(&env, &args); dict_clear(&args);
     float obs[2][DC_LEGACY_OBS_SIZE] = {}, actions[2] = {}, rewards[2] = {}, terminals[2] = {};
     unsigned char masks[2][DC_ACTIONS] = {};

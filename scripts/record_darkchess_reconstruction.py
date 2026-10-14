@@ -52,6 +52,7 @@ def main():
     parser.add_argument("--opponent-layers", type=int)
     parser.add_argument("--seed", type=int, default=20261014)
     parser.add_argument("--color", choices=["white", "black"], default="white")
+    parser.add_argument("--visible-king-safety", action="store_true")
     parser.add_argument("--max-plies", type=int, default=10000)
     parser.add_argument("--output", type=Path, default=ROOT / "reports/board-reconstruction-replay.html")
     args = parser.parse_args()
@@ -72,6 +73,8 @@ def main():
     command = [str(ROOT / "build/evaluate_darkchess_gpu"), "record", str(weights), str(head), str(hidden),
                str(layers), opponent, str(args.opponent_hidden or hidden), str(args.opponent_layers or layers),
                str(args.seed), args.color, str(args.max_plies), str(recording)]
+    if args.visible_king_safety:
+        command.append("1")
     subprocess.run(command, check=True, cwd=ROOT)
     game = json.loads(recording.read_text())
     output.write_text(render(game))

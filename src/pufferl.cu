@@ -996,7 +996,11 @@ constexpr int LOG_NF = (int)(sizeof(Log) / sizeof(float));
 
 // Shared host/device: fold Log into float acc; optionally clear the source.
 __host__ __device__ static inline void log_accum(float* acc, Log* log, int clear) {
-    if (log->n != 0.0f) {
+    if (log->n != 0.0f
+#ifdef PUFFER_DARKCHESS
+            || log->white_steps!=0 || log->black_steps!=0
+#endif
+            ) {
         const float* el = (const float*)log;
         for (int j = 0; j < LOG_NF; j++) {
             acc[j] += el[j];
@@ -1475,6 +1479,14 @@ void vec_log(VecEnv* vec, Dict* out, int clear) {
 
     float n = aggregate.n;
     Dict env_out = {0};
+#ifdef PUFFER_DARKCHESS
+    dict_set(&env_out,"white_transitions",aggregate.white_steps);
+    dict_set(&env_out,"black_transitions",aggregate.black_steps);
+    dict_set(&env_out,"white_active_transitions",aggregate.white_active_steps);
+    dict_set(&env_out,"black_active_transitions",aggregate.black_active_steps);
+    dict_set(&env_out,"white_completed_episodes",aggregate.white_episodes);
+    dict_set(&env_out,"black_completed_episodes",aggregate.black_episodes);
+#endif
     if (n > 0.0f) {
         for (int j = 0; j < LOG_NF; j++) {
             acc[j] /= n;

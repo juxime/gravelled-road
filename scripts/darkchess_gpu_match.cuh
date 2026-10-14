@@ -29,6 +29,7 @@ static DCLeagueOpponentResult matchup(const char* candidate, int hidden, int lay
             dict_set(&args, "num_agents", 2); dict_set(&args, "num_bots", 0);
             dict_set(&args, "bot_policy", 1); dict_set(&args, "max_plies", max_plies);
             dict_set(&args, "seed", seed);
+            dict_set(&args,"visible_king_safety",dc_eval_visible_king_safety);
             puf_init(&lane.env, &args); dict_clear(&args);
             for (int side = 0; side < 2; side++) {
                 lane.observations[side][DC_LOG_COEF_FEATURE] = logf(coefficient);

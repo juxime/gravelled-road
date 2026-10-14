@@ -1,6 +1,7 @@
 #pragma once
 #include "rules.h"
 #include "reconstruction.h"
+#include "visible_safety.h"
 
 typedef float obs_t;
 #define PUF_HAS_BOT_POLICY
@@ -15,6 +16,9 @@ typedef float obs_t;
 struct Log {
     float perf, score, episode_return, episode_length, n;
     float wins, draws, losses, invalids;
+    float white_episodes, black_episodes, white_wins, black_wins;
+    float white_steps, black_steps, white_active_steps, black_active_steps;
+    float safety_removed;
 };
 
 struct Env {
@@ -27,6 +31,8 @@ struct Env {
     uint64_t random_state;
     int agent_color[2], num_bots, bot_policy, max_plies;
     float random_opponent_percent;
+    float learner_black_percent;
+    int visible_king_safety;
 };
 
 static void dc_write_observations(Env* env) {
@@ -46,6 +52,12 @@ static void dc_write_observations(Env* env) {
             agent->action_mask[DC_NOOP] = 1;
         } else {
             for (int m = 0; m < count; m++) agent->action_mask[dc_action(moves[m], color)] = 1;
+            if(env->visible_king_safety) {
+                unsigned char filtered[DC_ACTIONS];
+                int removed=dc_visible_safety_mask(agent->observations,agent->action_mask,filtered);
+                memcpy(agent->action_mask,filtered,DC_ACTIONS);
+                if(i==0) env->log.safety_removed+=removed;
+            }
         }
     }
 }
@@ -53,7 +65,11 @@ static void dc_write_observations(Env* env) {
 static void dc_new_episode(Env* env) {
     dc_reset(&env->game);
     // Alternate randomly by episode, including historical-opponent games.
-    env->agent_color[0] = dc_random(&env->random_state) & 1 ? 1 : -1;
+    uint64_t color_draw=dc_random(&env->random_state);
+    // Preserve the original RNG path exactly for the default 50/50 curriculum.
+    env->agent_color[0] = env->learner_black_percent==0.5f
+        ? (color_draw&1?1:-1)
+        : ((double)(color_draw>>11)*0x1.0p-53<env->learner_black_percent?-1:1);
     env->agent_color[1] = -env->agent_color[0];
     if (env->num_agents == 2 && env->random_opponent_percent > 0)
         env->num_bots = (double)(dc_random(&env->random_state) >> 11) * 0x1.0p-53
@@ -77,6 +93,11 @@ void puf_init(Env* env, Dict* kwargs) {
     env->max_plies = (int)dict_get(kwargs, "max_plies");
     env->random_opponent_percent = dict_find(kwargs, "random_opponent_percent")
         ? dict_get(kwargs, "random_opponent_percent") : 0;
+    env->learner_black_percent=dict_find(kwargs,"learner_black_percent")
+        ?dict_get(kwargs,"learner_black_percent"):0.5f;
+    env->visible_king_safety=dict_find(kwargs,"visible_king_safety")
+        ?dict_get(kwargs,"visible_king_safety")!=0:0;
+    assert(isfinite(env->learner_black_percent)&&env->learner_black_percent>=0&&env->learner_black_percent<=1);
     assert(isfinite(env->random_opponent_percent) && env->random_opponent_percent >= 0
         && env->random_opponent_percent <= 1);
     assert((env->num_agents == 2 && env->num_bots == 0)
@@ -105,6 +126,15 @@ static int dc_bot_action(Env* env) {
     DCMove moves[DC_MAX_MOVES];
     int count = dc_moves(&view_board, color, moves);
     assert(count > 0);
+    if(env->visible_king_safety) {
+        float observation[DC_OBS_SIZE]; unsigned char original[DC_ACTIONS]={0},filtered[DC_ACTIONS];
+        dc_encode_view(view,color,view_board.ply,0,observation);
+        for(int i=0;i<count;i++) original[dc_action(moves[i],color)]=1;
+        dc_visible_safety_mask(observation,original,filtered);
+        int kept=0;
+        for(int i=0;i<count;i++) if(filtered[dc_action(moves[i],color)]) moves[kept++]=moves[i];
+        count=kept; assert(count>0);
+    }
     if (env->bot_policy == 1) return dc_action(moves[dc_random(&env->random_state) % count], color);
     static const float values[8] = {0, 1, 3, 3, 5, 9, 1000, 0};
     float best = -1e30f;
@@ -133,6 +163,11 @@ void puf_step(Env* env) {
     }
     env->boundary_reached = 0;
     int mover = env->agent_color[0] == board->turn ? 0 : 1;
+    if(env->agent_color[0]==1) {
+        env->log.white_steps++; env->log.white_active_steps+=mover==0;
+    } else {
+        env->log.black_steps++; env->log.black_active_steps+=mover==0;
+    }
     int action;
     if (mover == 1 && env->num_bots) {
         action = dc_bot_action(env);
@@ -156,6 +191,8 @@ void puf_step(Env* env) {
         env->log.draws += result == 0;
         env->log.losses += result < 0;
         env->log.n += 1;
+        if(env->agent_color[0]==1) {env->log.white_episodes++;env->log.white_wins+=result>0;}
+        else {env->log.black_episodes++;env->log.black_wins+=result>0;}
         for (int i = 0; i < env->num_agents; i++) {
             env->agents[i].rewards[0] = (float)(board->winner * env->agent_color[i]);
             env->agents[i].terminals[0] = 1;
@@ -178,6 +215,13 @@ void puf_log(Log* log, Dict* out) {
     dict_set(out, "draws", log->draws);
     dict_set(out, "losses", log->losses);
     dict_set(out, "invalids", log->invalids);
+    dict_set(out,"white_win_rate",log->white_episodes?log->white_wins/log->white_episodes:0);
+    dict_set(out,"black_win_rate",log->black_episodes?log->black_wins/log->black_episodes:0);
+    float episodes=log->white_episodes+log->black_episodes;
+    dict_set(out,"black_episode_fraction",episodes?log->black_episodes/episodes:0);
+    float steps=log->white_steps+log->black_steps;
+    dict_set(out,"black_transition_fraction",steps?log->black_steps/steps:0);
+    dict_set(out,"safety_removed_per_game",log->safety_removed);
 }
 
 void puf_render(Env* env) {
