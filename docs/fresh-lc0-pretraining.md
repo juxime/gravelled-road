@@ -114,3 +114,24 @@ Stockfish comes from the official `sf_8` source release, archive SHA-256
 `e2b77d801d8837c22c2391b8cae08622c1434a2bb5947ddb08b081e1ad35c76c`.
 The source and GPLv3 license are retained alongside the local binary. Protocol
 and execution files record its binary hash and search settings.
+
+## Accuracy-gated continuation
+
+The live run now uses `--target-accuracy .6 --continue-until-target`. Its former
+six-hour limit is retained only as the learning-rate decay duration: fresh-data
+training continues past it until both generated held-out agreement and rolling
+agreement on at least 2,048 fresh, pre-update labels reach 60%. The doubled
+0.0012-to-0.0002 schedule and its elapsed clock are preserved; after six hours
+the rate stays at 0.0002. Existing checkpoints, Adam state, exclusion ledger,
+validation sets and expert baseline survive the transition. No extra GPU is
+allocated. The existing job/resumer infrastructure resumes from these artifacts.
+
+A qualifying model is exported separately from the best-CE model, because the
+model with the lowest cross-entropy may have lower top-1 accuracy. The shared
+PPO manager independently checks both selected-model accuracy measurements,
+minimum fresh sample count and expert consistency before accepting the model.
+An expert-regression stop pauses this learner for review and leaves it out of
+PPO; the other learners continue. The expert dataset remains evaluation-only,
+with the same check frequency, reference and two-warning stopping thresholds.
+The 60% goal is a required handoff condition, not a guarantee that a fogged
+student can match a full-information teacher that accurately.

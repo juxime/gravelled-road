@@ -96,6 +96,12 @@ class FreshLc0Tests(unittest.TestCase):
         self.assertTrue(fresh.expert_bad(reference,dict(human_accuracy=.33,human_ce=2.76)))
 
     def test_guard_stops_after_two_drops_and_returns_safe_weights(self):
+        self.run_guard(False)
+
+    def test_continue_until_target_crosses_time_limit_but_expert_guard_pauses_it(self):
+        self.run_guard(True)
+
+    def run_guard(self, persistent):
         torch.set_num_threads(1)
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);source=folder/'start.bin'
@@ -117,16 +123,22 @@ class FreshLc0Tests(unittest.TestCase):
                 return result
             args=SimpleNamespace(weights=source,experts=expert_folder,previous_cache=folder/'old.jsonl',
                 engine=folder/'engine',network=folder/'network',folder=folder/'run',device='cpu',
-                seed=1,seconds=100,batch_games=1,max_plies=4,validation_games=1,validate_labels=1,
+                seed=1,seconds=1 if persistent else 100,batch_games=1,max_plies=4,validation_games=1,validate_labels=1,
                 learning_rate=.0006,final_learning_rate=.0001,reconstruction_lambda=.1,
-                expert_accuracy_drop=.02,expert_ce_increase=.1,expert_patience=2,target_accuracy=.8)
+                expert_accuracy_drop=.02,expert_ce_increase=.1,expert_patience=2,target_accuracy=.8,
+                continue_until_target=persistent)
             student=fresh.Student
             engine=SimpleNamespace(quit=lambda:None)
+            clock=[0.]
+            def game(*args,**kwargs):
+                clock[0]+=2
+                return [seq],dict(fresh=4,queries=4)
             with patch.object(fresh.chess.engine.SimpleEngine,'popen_uci',return_value=engine),\
                  patch.object(fresh,'load_sequences',return_value=experts),\
                  patch.object(fresh,'Student',side_effect=lambda **kw:student(hidden=8,layers=2,**kw)),\
                  patch.object(fresh,'score',side_effect=metric),\
-                 patch.object(fresh,'generate_game',return_value=([seq],dict(fresh=4,queries=4))),\
+                 patch.object(fresh,'generate_game',side_effect=game),\
+                 patch.object(fresh.time,'monotonic',side_effect=lambda:clock[0]),\
                  patch('builtins.print'):
                 fresh.train(args)
             result=json.loads((args.folder/'result.json').read_text())
@@ -136,10 +148,51 @@ class FreshLc0Tests(unittest.TestCase):
             self.assertEqual(result['sha256'],fresh.digest(source))
             self.assertEqual(result['head_sha256'],fresh.digest(Path(str(source)+'.recon')))
             self.assertFalse(result['target_reached'])
+            self.assertEqual(result['status'],'paused' if persistent else 'complete')
+            if persistent:self.assertGreater(result['elapsed_seconds'],args.seconds)
             progress=json.loads((args.folder/'progress.json').read_text())
             for elapsed in progress['phase_seconds'].values():
                 self.assertGreaterEqual(elapsed,0)
                 self.assertLessEqual(elapsed,progress['elapsed_seconds'])
+
+    def test_target_returns_qualifying_model_even_when_old_checkpoint_has_lower_ce(self):
+        torch.set_num_threads(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);source=folder/'start.bin'
+            fresh.Student(hidden=8,layers=2,reconstruction=True).save_native(source)
+            for name in ('engine','network','old.jsonl'):(folder/name).write_text('' if name.endswith('jsonl') else name)
+            experts_folder=folder/'experts';experts_folder.mkdir()
+            (experts_folder/'manifest.json').write_text(json.dumps(dict(sequences=[dict(split='validation',human_labels=1)])))
+            seq=dict(observations=torch.randn(4,899),teacher=torch.tensor([2,3,2,3]),
+                human=torch.full((4,),fresh.IGNORE),legal=torch.ones(4,fresh.ACTIONS,dtype=torch.bool),
+                board_targets=torch.full((4,64),2))
+            experts=[{**seq,'human':torch.tensor([2,3,2,3])}];checks=[0]
+            def metric(model,sequences,*unused):
+                if sequences is experts:return dict(human_accuracy=.32,human_ce=2.)
+                checks[0]+=1
+                return dict(teacher_ce=1. if checks[0]==1 else 2.,
+                    teacher_accuracy=.2 if checks[0]==1 else .65,teacher_n=4)
+            args=SimpleNamespace(weights=source,experts=experts_folder,previous_cache=folder/'old.jsonl',
+                engine=folder/'engine',network=folder/'network',folder=folder/'run',device='cpu',
+                seed=1,seconds=100,batch_games=1,max_plies=4,validation_games=1,validate_labels=1,
+                learning_rate=.0006,final_learning_rate=.0001,reconstruction_lambda=.1,
+                expert_accuracy_drop=.02,expert_ce_increase=.1,expert_patience=2,target_accuracy=.6,
+                continue_until_target=True)
+            student=fresh.Student
+            with patch.object(fresh.chess.engine.SimpleEngine,'popen_uci',return_value=SimpleNamespace(quit=lambda:None)),\
+                 patch.object(fresh,'load_sequences',return_value=experts),\
+                 patch.object(fresh,'Student',side_effect=lambda **kw:student(hidden=8,layers=2,**kw)),\
+                 patch.object(fresh,'score',side_effect=metric),\
+                 patch.object(fresh,'generate_game',return_value=([seq],dict(fresh=4,queries=4))),\
+                 patch('builtins.print'):
+                fresh.train(args)
+            result=json.loads((args.folder/'result.json').read_text())
+            self.assertEqual(result['status'],'complete');self.assertTrue(result['target_reached'])
+            self.assertEqual(result['best_update'],0);self.assertEqual(result['updates'],1)
+            self.assertEqual(Path(result['weights']).name,'qualified.bin')
+            self.assertNotEqual(result['sha256'],fresh.digest(args.folder/'best.bin'))
+            self.assertGreaterEqual(result['selected_validation']['teacher']['teacher_accuracy'],.6)
+            self.assertGreaterEqual(result['selected_validation']['fresh_pretraining_accuracy'],.6)
 
 
 if __name__=='__main__':unittest.main()

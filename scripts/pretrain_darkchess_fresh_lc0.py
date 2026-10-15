@@ -179,6 +179,7 @@ def train(args):
     if device.type=='cuda':torch.cuda.set_per_process_memory_fraction(.20)
     folder=args.folder.resolve();folder.mkdir(parents=True,exist_ok=True)
     teacher=getattr(args,'teacher','lc0')
+    continue_until_target=getattr(args,'continue_until_target',False)
     teacher_name='Stockfish 8 depth '+str(getattr(args,'teacher_depth',2)) if teacher=='stockfish' else 'Lc0'
     protocol=dict(source_weights=str(args.weights.resolve()),source_sha256=digest(args.weights),
         source_head_sha256=digest(Path(str(args.weights)+'.recon')),
@@ -197,6 +198,8 @@ def train(args):
     if teacher=='stockfish':
         protocol.update(teacher='Stockfish; full-information shallow search; full history',lc0_weight=0,stockfish_weight=1,
             teacher_depth=args.teacher_depth,teacher_nodes=args.teacher_nodes,teacher_skill=20)
+    if continue_until_target:
+        protocol['continue_until_target']=True
     protocol_path=folder/'protocol.json'
     if protocol_path.exists() and json.loads(protocol_path.read_text())!=protocol:
         raise ValueError('Fresh-data pretraining protocol changed')
@@ -239,6 +242,7 @@ def train(args):
         state['phase_seconds']={key:0. for key in state['phase_seconds']}
     began=time.monotonic()
     elapsed=lambda:state['elapsed']+time.monotonic()-began
+    within_budget=lambda:continue_until_target or elapsed()<args.seconds
     def progress(status='training', validation=None, expert=None):
         payload=dict(status=status,updates=state['updates'],games_processed=state['games'],
             fresh_teacher_labels=state['fresh_labels'],teacher_queries=state['teacher_queries'],
@@ -248,6 +252,8 @@ def train(args):
             train_reconstruction_ce=state['last_aux'],expert_bad_checks=state['bad_checks'],
             teacher_backend=execution['teacher_backend'],matmul_precision=execution['matmul_precision'],
             teacher_name=teacher_name,
+            target_accuracy=args.target_accuracy,continue_until_target=continue_until_target,
+            learning_rate=optimizer.param_groups[0]['lr'],
             phase_seconds=state['phase_seconds'],
             phase_elapsed_seconds=max(0,elapsed()-state.get('prior_elapsed_seconds',0)),
             statistics=dict(games_saved=state['games'],human_labels=0,teacher_labels=state['fresh_labels']))
@@ -293,11 +299,14 @@ def train(args):
             state['phase_seconds']['validation']+=time.monotonic()-start
             bad=expert_bad(state['reference'],expert,args.expert_accuracy_drop,args.expert_ce_increase)
             state['bad_checks']=state['bad_checks']+1 if bad else 0
+            rolling_n=sum(r['n'] for r in state['rolling'])
+            fresh_accuracy=sum(r['correct'] for r in state['rolling'])/max(rolling_n,1)
+            selection=dict(teacher=validation_score,teacher_name=teacher_name,expert=expert,updates=state['updates'],
+                fresh_pretraining_accuracy=fresh_accuracy,fresh_pretraining_n=rolling_n,expert_consistent=not bad)
+            if teacher=='lc0':selection['lc0']=validation_score
             if not bad and validation_score['teacher_ce']<state['best']-.001:
                 state['best']=validation_score['teacher_ce'];state['best_update']=state['updates']
                 model.save_native(folder/'best.bin')
-                selection=dict(teacher=validation_score,teacher_name=teacher_name,expert=expert,updates=state['updates'])
-                if teacher=='lc0':selection['lc0']=validation_score
                 atomic_json(folder/'best-validation.json',selection)
             state['last_check_labels']=state['fresh_labels']
             save()
@@ -305,17 +314,19 @@ def train(args):
             if anchor_score is not None:row['lc0_anchor_validation']=anchor_score
             with (folder/'validation.jsonl').open('a') as stream:stream.write(json.dumps(row)+'\n')
             print(json.dumps(row),flush=True)
-            rolling_n=sum(r['n'] for r in state['rolling'])
-            fresh_accuracy=sum(r['correct'] for r in state['rolling'])/max(rolling_n,1)
             if state['bad_checks']>=args.expert_patience:return 'expert_consistency_guard'
             if not bad and validation_score['teacher_accuracy']>=args.target_accuracy and rolling_n>=args.validate_labels and fresh_accuracy>=args.target_accuracy:
+                # Lowest CE and highest top-1 accuracy can select different
+                # checkpoints. Export the model that actually passed the gate.
+                model.save_native(folder/'qualified.bin')
+                atomic_json(folder/'qualified-validation.json',selection)
                 return 'target_accuracy'
             return None
         reason=check()
-        while reason is None and elapsed()<args.seconds:
+        while reason is None and within_budget():
             sequences=[]
             for _ in range(args.batch_games):
-                if elapsed()>=args.seconds:break
+                if not within_budget():break
                 game_index=state['next_game'];state['next_game']+=1
                 start=time.monotonic()
                 rows,stats=generate_game(native,engine,ledger,args.seed,game_index,'train',args.max_plies,teacher_limit)
@@ -334,7 +345,7 @@ def train(args):
             training_began=time.monotonic()
             data=padded_batch(sequences,device);hidden=None
             for start in range(0,len(data['observations']),32):
-                if elapsed()>=args.seconds:break
+                if not within_budget():break
                 batch={k:v[start:start+32] for k,v in data.items()}
                 fraction=min(1.,elapsed()/args.seconds)
                 lr=args.final_learning_rate+.5*(args.learning_rate-args.final_learning_rate)*(1+math.cos(math.pi*fraction))
@@ -352,15 +363,16 @@ def train(args):
         if not torch.equal(original_value,model.decoder.weight[-1]):
             raise ValueError('Value head changed during imitation')
         model.save_native(folder/'final.bin')
-        selected=folder/'best.bin'
-        result=dict(status='complete',stop_reason=reason,updates=state['updates'],
+        qualified=reason=='target_accuracy'
+        selected=folder/('qualified.bin' if qualified else 'best.bin')
+        result=dict(status='paused' if continue_until_target and not qualified else 'complete',stop_reason=reason,updates=state['updates'],
             elapsed_seconds=elapsed(),best_update=state['best_update'],best_validation_ce=state['best'],
             fresh_teacher_labels=state['fresh_labels'],weights=str(selected),sha256=digest(selected),
             head_sha256=digest(Path(str(selected)+'.recon')),expert_reference=state['reference'],
-            selected_validation=json.loads((folder/'best-validation.json').read_text()),
+            selected_validation=json.loads((folder/('qualified-validation.json' if qualified else 'best-validation.json')).read_text()),
             human_weight=0,lc0_weight=int(teacher=='lc0'),stockfish_weight=int(teacher=='stockfish'),
             teacher_name=teacher_name,reconstruction_lambda=args.reconstruction_lambda,
-            target_accuracy=args.target_accuracy,target_reached=reason=='target_accuracy')
+            target_accuracy=args.target_accuracy,target_reached=qualified,continue_until_target=continue_until_target)
         atomic_json(folder/'result.json',result)
         progress(reason)
         print(json.dumps(result),flush=True)
@@ -383,6 +395,8 @@ def main():
     p.add_argument('--validation-games',type=int,default=16);p.add_argument('--validate-labels',type=int,default=2048)
     p.add_argument('--expert-accuracy-drop',type=float,default=.02);p.add_argument('--expert-ce-increase',type=float,default=.10)
     p.add_argument('--expert-patience',type=int,default=2);p.add_argument('--target-accuracy',type=float,default=.8)
+    p.add_argument('--continue-until-target',action='store_true',
+        help='Continue on fresh data beyond --seconds until the accuracy gate passes; expert guard still stops training')
     p.add_argument('--seed',type=int,default=7415)
     p.add_argument('--accelerated-engine',type=Path)
     p.add_argument('--teacher-backend',choices=('eigen','cuda','cuda-fp16'),default='eigen')
