@@ -351,6 +351,18 @@ class SharedLeagueTests(unittest.TestCase):
             self.assertEqual(shared.commit_promotion(folder,state,self.worker('branching'),newer,probe,confirm),'pool_changed')
             self.assertEqual(shared.load(folder)['version'],1)
 
+    def test_promotion_hashes_candidate_once_when_checking_the_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            weights=folder/'candidate.bin';weights.write_bytes(b'new candidate')
+            probe,confirmation=self.reports(weights,state)
+            with patch.object(shared,'digest',wraps=digest) as hash_file:
+                shared.commit_promotion(folder,state,self.worker('baseline'),weights,probe,confirmation)
+            # The lower-level freeze independently verifies the saved artifact;
+            # the archive membership scan needs only one candidate hash.
+            candidate_calls=[call for call in hash_file.call_args_list if call.args==(weights,)]
+            self.assertEqual(len(candidate_calls),1)
+
     def test_simultaneous_qualifications_cannot_promote_against_a_stale_pool(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);state=self.fixture(folder)

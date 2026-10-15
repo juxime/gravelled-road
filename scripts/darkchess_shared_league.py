@@ -228,7 +228,8 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
         current = load(folder)
         if current['version'] != snapshot['version'] or current['pool'] != snapshot['pool']:
             return 'pool_changed'
-        if any(b['sha256'] == digest(weights) for b in current['archive']):
+        candidate_sha = digest(weights)
+        if any(b['sha256'] == candidate_sha for b in current['archive']):
             return 'already_frozen'
         # A preemption can leave the immutable copy just before the registry
         # commit. Preserve that unreferenced file without blocking the next ID.
