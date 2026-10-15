@@ -183,7 +183,7 @@ class SharedLeagueTests(unittest.TestCase):
             folder=Path(tmp);state=self.fixture(folder)
             settings=dict(initial_probability=.2,middle_probability=.8*2/3,
                           end_probability=.8/3,capture_probability=1,max_captures_per_stage=5,max_captures_per_game=5,
-                          capacity_per_stage=4096,restore_capacity=16384)
+                          capacity_per_stage=4096,restore_capacity=16384,capture_interval_min=2,capture_interval_max=4)
             for method in shared.METHODS:
                 worker=self.worker(method);worker['branching_options']=settings
                 options=shared.training_options(folder,worker,state,524288)
@@ -192,6 +192,8 @@ class SharedLeagueTests(unittest.TestCase):
                 self.assertEqual(options.get('branching.max_captures_per_stage'),5 if method=='branching' else None)
                 self.assertEqual(options.get('branching.max_captures_per_game'),5 if method=='branching' else None)
                 self.assertEqual(options.get('branching.capacity_per_stage'),4096 if method=='branching' else None)
+                self.assertEqual(options.get('branching.capture_interval_min'),2 if method=='branching' else None)
+                self.assertEqual(options.get('branching.capture_interval_max'),4 if method=='branching' else None)
 
     def test_promotion_preserves_head_tags_and_updates_shared_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:

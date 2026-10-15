@@ -53,6 +53,24 @@ snapshot starts after 12.7 million new steps. Larger-cache checks on the next
 pool did not establish a benefit, so production retains 2,048 slots per stage.
 See `reports/five-snapshots-validation.json` for settings, metrics and limits.
 
+The subsequent sampling revision replaces greedy captures with random spacing.
+The first saved position is selected among the first four eligible learner
+turns; subsequent captures are 2--4 eligible learner turns apart, with the same
+five-position quota. This avoids filling the quota at consecutive early
+positions. It remains online and preserves the existing stage filters, cache
+capacity, setup moves and recurrent training boundaries. The old 1/1 interval
+defaults remain available for reproduction. Worker-specific interval settings
+are included in future frozen-bot metadata. Short games may provide fewer
+positions; the 80% snapshot request is still a target rather than a guarantee.
+The switch is recorded at 1,585,446,912 agent steps; `branching_000010`
+restores the latest saved weights with a fresh optimizer. Baseline and
+reconstruction retain their running processes. In a short identical-weight,
+fixed-pool ABBA check, consecutive captures fell from 100% to zero and the first
+capture moved from mean ply 16.89 to 19.47. Snapshot episode starts changed from
+44.09% to 41.42%. Runtime was comparable amid shared-GPU variability; this does
+not establish improved strength per hour. Settings and raw measurements are in
+`reports/spaced-snapshots-validation.json`.
+
 **Uniform-random training opponents are disabled for all three.** Every worker
 uses `env.num_bots=0`, `env.random_opponent_percent=0` and the same absolute
 `selfplay.external_pool` path. The pool contains only frozen neural policies.

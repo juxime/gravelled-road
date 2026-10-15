@@ -99,7 +99,24 @@ The current shared branching worker overrides the defaults: 20% fresh / 80%
 snapshot requests (middle/end in a 2:1 ratio), capture probability 1, and five
 snapshots per original game across both stages, each with up to three children.
 These are different saved positions, not extra repetitions of one action.
-An original game need not reach five eligible positions. At each PPO update all
+The worker now uses `capture_interval_min=2`, `capture_interval_max=4`: its first
+capture is chosen uniformly among the first four eligible learner turns, then
+each following capture is scheduled 2--4 eligible learner turns later. At fixed
+eligibility this spreads five opportunities over an average 12 learner-turn
+intervals rather than the greedy four. Turns that fail the existing stage,
+material, legal-choice or learner-to-move filters do not advance this clock.
+The clock persists across PPO updates; expired unused points release quota but
+do not reset the sampling schedule. Each new original game gets a new schedule.
+The default 1/1 intervals reproduce the greedy sampler without extra RNG draws.
+
+This is online random spacing, not a uniform sample of the unknown eventual
+game length. Long games can still exhaust five captures before ending, while
+short games may supply fewer than five. It needs no completed-game wait, opening
+replay, extra network pass or increased cache. Capture probability additionally
+thins scheduled opportunities; cache-full opportunities are skipped, rather
+than bunched into the next available turn. `branch/capture_mean_ply`, capture-ply
+bins, `capture_mean_eligible_gap` and `capture_adjacent_fraction` expose the
+resulting spread. At each PPO update all
 cached positions expire, so the configured request split is not a guarantee of
 the measured episode-start split. The dashboard displays both separately.
 

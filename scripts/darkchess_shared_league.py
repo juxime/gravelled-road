@@ -181,7 +181,7 @@ def training_options(folder, worker, state, steps):
         settings=worker.get('branching_options',{})
         for key in ('initial_probability','middle_probability','end_probability',
                     'capture_probability','max_captures_per_stage','max_captures_per_game',
-                    'capacity_per_stage','restore_capacity'):
+                    'capacity_per_stage','restore_capacity','capture_interval_min','capture_interval_max'):
             if key in settings:options['branching.'+key]=settings[key]
     return options
 

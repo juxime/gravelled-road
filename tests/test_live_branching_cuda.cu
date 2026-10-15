@@ -56,7 +56,7 @@ static void test_interior_seed_and_gradient_cut(int T,bool tiled) {
     cudaFree(alloc.mem);
 }
 
-static PuffeRL* create_test_trainer(bool distinct=false,int captures=1) {
+static PuffeRL* create_test_trainer(bool distinct=false,int captures=1,bool spaced=false) {
     Ini ini={};puf_ini_load_env(&ini,"darkchess",0,nullptr);
     const char* options[][2]={
         {"base.async","0"},{"base.cudagraphs","1"},{"base.reset_every_horizon","0"},
@@ -78,6 +78,8 @@ static PuffeRL* create_test_trainer(bool distinct=false,int captures=1) {
     puf_ini_put(&ini,"branching.distinct_first_moves",distinct?"1":"0");
     puf_ini_put(&ini,"branching.max_captures_per_stage",captures==1?"1":"5");
     puf_ini_put(&ini,"branching.max_captures_per_game",captures==1?"0":"5");
+    puf_ini_put(&ini,"branching.capture_interval_min",spaced?"2":"1");
+    puf_ini_put(&ini,"branching.capture_interval_max",spaced?"4":"1");
     if(captures>1) {
         puf_ini_put(&ini,"branching.capacity_per_stage","256");
         puf_ini_put(&ini,"branching.restore_capacity","1024");
@@ -130,8 +132,8 @@ static void verify_recorded_probability(PuffeRL* p) {
     cudaFree(alloc.mem);
 }
 
-static void test_live_mode(bool distinct,int captures=1) {
-    auto* p=create_test_trainer(distinct,captures);auto* b=p->branching;
+static void test_live_mode(bool distinct,int captures=1,bool spaced=false) {
+    auto* p=create_test_trainer(distinct,captures,spaced);auto* b=p->branching;
     uint64_t frozen=policy_parameter_hash(&p->policies[1]);
     rollouts(p);
     assert(b->stats.verified_captures>0&&b->stats.verified_restores>0);
@@ -168,6 +170,9 @@ static void test_live_mode(bool distinct,int captures=1) {
             int same_root=0;
             for(auto& point:b->points) if(point.ready&&point.root==b->points[i].root) same_root++;
             assert(same_root<=captures&&"Per-game snapshot cap was exceeded across stages");
+            if(spaced) for(size_t j=0;j<i;j++) if(b->points[j].ready&&b->points[j].root==b->points[i].root)
+                assert(abs(b->points[i].eligible_index-b->points[j].eligible_index)>=2
+                    &&"Adjacent eligible positions were captured despite minimum spacing");
         }
     }
     verify_recorded_probability(p);
@@ -187,6 +192,10 @@ static void test_live_mode(bool distinct,int captures=1) {
     double black=(double)b->stats.starts_colors[1]/(b->stats.starts_colors[0]+b->stats.starts_colors[1]);
     assert(black>0.4&&black<0.6);
     Dict log={};dc_branch_log(p,&log);
+    if(spaced) {
+        assert(dict_get(&log,"branch/capture_adjacent_fraction")==0);
+        assert(dict_get(&log,"branch/capture_mean_eligible_gap")>=2);
+    }
     printf("Live branching: generated=%g consumed=%g verified=%g divergence=%g black_starts=%.4f\n",
         dict_get(&log,"branch/generated"),dict_get(&log,"branch/consumed"),dict_get(&log,"branch/verified_restores"),
         dict_get(&log,"branch/first_action_divergence"),black);
@@ -195,6 +204,27 @@ static void test_live_mode(bool distinct,int captures=1) {
     rollouts(p);
     for(auto& point:b->points) if(point.ready) assert(point.phase==b->phase);
     close_pufferl(p);
+}
+
+static void test_random_capture_spacing() {
+    DCBranching b;b.rng.resize(1);b.rng[0]=UINT64_C(123456789);
+    DCBranchEnv greedy;
+    for(int i=1;i<=12;i++) {assert(dc_branch_capture_due(&b,&greedy,0));assert(greedy.eligible_seen==i);}
+    assert(b.rng[0]==UINT64_C(123456789)&&"Default scheduling changed legacy RNG");
+    b.capture_interval_min=2;b.capture_interval_max=4;
+    int first_counts[5]={},gaps[5]={};double span=0;
+    for(int game=0;game<2000;game++) {
+        DCBranchEnv env;int first=0,last=0,count=0;
+        for(int t=1;t<=32;t++) if(dc_branch_capture_due(&b,&env,0)&&count<5) {
+            if(!count) {first=t;first_counts[t]++;assert(t>=1&&t<=4);}
+            else {int gap=t-last;assert(gap>=2&&gap<=4);gaps[gap]++;}
+            last=t;count++;
+        }
+        assert(count==5);span+=last-first;
+    }
+    for(int t=1;t<=4;t++) assert(first_counts[t]>350&&first_counts[t]<650);
+    for(int t=2;t<=4;t++) assert(gaps[t]>2300&&gaps[t]<3000);
+    assert(span/2000>11.5&&span/2000<12.5); // Greedy spans only four eligible turns.
 }
 
 static void test_ranked_alternatives() {
@@ -241,6 +271,7 @@ int main() {
     test_interior_seed_and_gradient_cut(4,false);
     test_interior_seed_and_gradient_cut(128,true);
     test_ranked_alternatives();test_setup_game();
-    test_live_mode(false);test_live_mode(true);test_live_mode(true,5);
+    test_random_capture_spacing();
+    test_live_mode(false);test_live_mode(true);test_live_mode(true,5);test_live_mode(true,5,true);
     puts("Interior RNN restore, finite differences, gradient boundaries, live two-player memory, on-policy logp/value, pool compatibility, version expiry and parallel color checks passed");
 }

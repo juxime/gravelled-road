@@ -13,7 +13,7 @@ struct DCBranchPoint {
     DCGame game={};
     uint64_t root=0,phase=0,policy_version[2]={},environment_rng=0;
     int policies[2]={},colors[2]={},num_bots=0,depth=0,stage=0,uses=0;
-    int source_env=-1,parent_action=-1;
+    int source_env=-1,parent_action=-1,eligible_index=0;
     int first_actions[16]={},first_count=0;
     float first_probabilities[16]={};
     float entropy=0;
@@ -23,6 +23,7 @@ struct DCBranchPoint {
 struct DCBranchEnv {
     uint64_t root=0;
     int depth=0,captured[3]={},color=0,start_ply=0,steps=0;
+    int eligible_seen=0,next_capture_at=0,last_capture_at=0;
     int pending_child=-1;
     bool initialized=false;
 };
@@ -35,6 +36,8 @@ struct DCBranchStats {
     uint64_t divergent_first_actions=0,compared_first_actions=0,held=0;
     uint64_t verified_captures=0,verified_restores=0;
     uint64_t setup_moves=0,setup_terminal=0;
+    uint64_t capture_ply_sum=0,capture_first_ply_sum=0,capture_first_count=0;
+    uint64_t capture_gap_sum=0,capture_gap_count=0,capture_adjacent=0,capture_bins[4]={};
     double environment_clone_seconds=0,prepare_seconds=0,rnn_clone_seconds=0;
     double selected_entropy=0,selected_ply[3]={};
     double setup_probability=0,setup_seconds=0;
@@ -42,6 +45,7 @@ struct DCBranchStats {
 struct DCBranching {
     std::mutex mutex;
     int capacity=0,total_slots=0,max_continuations=0,max_depth=0,max_captures_per_stage=1,max_captures_per_game=0;
+    int capture_interval_min=1,capture_interval_max=1;
     int middle_ply=0,middle_pieces=0,end_ply=0,end_pieces=0,min_pieces=0,remaining=0;
     int used[2]={};
     bool entropy_priority=false,balance=false,verify=false,distinct_first_moves=false;
@@ -92,6 +96,21 @@ static int dc_branch_stage(const DCBoard* board,DCBranching* b,int max_plies) {
 }
 static double dc_branch_random(DCBranching* b,int buffer) {
     return (double)(dc_random(&b->rng[buffer])>>11)*0x1.0p-53;
+}
+static int dc_branch_interval(DCBranching* b,int buffer,int low,int high) {
+    return low==high?low:low+(int)(dc_branch_random(b,buffer)*(high-low+1));
+}
+// Online randomized spacing: no future game length, replay, or saved-memory
+// replacement is needed. A 1/1 interval retains the original greedy schedule
+// without consuming any extra random numbers. Counters span PPO updates.
+static bool dc_branch_capture_due(DCBranching* b,DCBranchEnv* env,int buffer) {
+    env->eligible_seen++;
+    if(!env->next_capture_at)
+        env->next_capture_at=dc_branch_interval(b,buffer,1,b->capture_interval_max);
+    if(env->eligible_seen<env->next_capture_at) return false;
+    env->next_capture_at=env->eligible_seen+
+        dc_branch_interval(b,buffer,b->capture_interval_min,b->capture_interval_max);
+    return true;
 }
 static int dc_branch_desired_black(DCBranching* b,int buffer,int current_color) {
     if(!b->balance) return current_color==-1;
@@ -163,6 +182,8 @@ static DCBranching* dc_branch_create(PuffeRL* p,Ini* ini) {
     b->max_depth=puf_ini_get(ini,"branching","max_depth");
     b->max_captures_per_stage=puf_ini_get(ini,"branching","max_captures_per_stage");
     b->max_captures_per_game=puf_ini_get(ini,"branching","max_captures_per_game");
+    b->capture_interval_min=puf_ini_get(ini,"branching","capture_interval_min");
+    b->capture_interval_max=puf_ini_get(ini,"branching","capture_interval_max");
     b->middle_ply=puf_ini_get(ini,"branching","middle_min_ply");
     b->middle_pieces=puf_ini_get(ini,"branching","middle_max_pieces");
     b->end_ply=puf_ini_get(ini,"branching","end_min_ply");
@@ -186,6 +207,8 @@ static DCBranching* dc_branch_create(PuffeRL* p,Ini* ini) {
     assert(b->max_depth>=1&&b->middle_ply>=1&&b->end_ply>=b->middle_ply&&b->remaining>=1);
     assert(b->max_captures_per_stage>=1&&b->max_captures_per_stage<=64);
     assert(b->max_captures_per_game>=0&&b->max_captures_per_game<=64);
+    assert(b->capture_interval_min>=1&&b->capture_interval_min<=b->capture_interval_max
+        &&b->capture_interval_max<=1024);
     assert(isfinite(b->capture_probability)&&b->capture_probability>=0&&b->capture_probability<=1);
     assert(isfinite(b->random_fraction)&&b->random_fraction>=0&&b->random_fraction<=1);
     assert(b->color_tolerance>=0&&b->color_tolerance<=0.25);
@@ -341,6 +364,7 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
             }
         }
         meta.initialized=true;meta.steps=0;std::fill_n(meta.captured,3,0);meta.pending_child=-1;
+        meta.eligible_seen=0;meta.next_capture_at=0;meta.last_capture_at=0;
         int actual=0;
         if(selected>=0) {
             auto& point=b->points[selected];
@@ -397,21 +421,36 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
             b->stats.transitions_colors[env.agent_color[side]<0]++;
             b->stats.active_colors[env.agent_color[side]<0]+=env.game.board.turn==env.agent_color[side];
         }
-        if(meta.depth>=b->max_depth||dc_branch_random(b,buffer)>=b->capture_probability) continue;
+        if(meta.depth>=b->max_depth) continue;
+        bool spaced=b->capture_interval_max>1;
+        // Preserve the legacy RNG stream in the default 1/1 mode. In spaced
+        // mode probability thinning comes after the eligibility clock.
+        if(!spaced&&dc_branch_random(b,buffer)>=b->capture_probability) continue;
         if(b->distinct_first_moves&&env.game.board.turn!=env.agent_color[0]) continue;
         int stage=dc_branch_stage(&env.game.board,b,env.max_plies);
-        if(!stage||meta.captured[stage]>=b->max_captures_per_stage) continue;
-        if(b->max_captures_per_game&&meta.captured[0]>=b->max_captures_per_game) continue;
+        if(!stage) continue;
         Agent* moving=&env.agents[env.game.board.turn==env.agent_color[0]?0:1];
         int legal=0;for(int a=0;a<DC_NOOP;a++) legal+=moving->action_mask[a]!=0;
         if(legal<=1) continue;
+        if(!dc_branch_capture_due(b,&meta,buffer)) continue;
+        if(meta.captured[stage]>=b->max_captures_per_stage) continue;
+        if(b->max_captures_per_game&&meta.captured[0]>=b->max_captures_per_game) continue;
+        if(spaced&&dc_branch_random(b,buffer)>=b->capture_probability) continue;
         if(b->used[stage-1]>=b->capacity) {b->stats.rejected_full++;continue;}
         int slot=(stage-1)*b->capacity+b->used[stage-1]++;
         auto& point=b->points[slot];point=DCBranchPoint();
         double copy_start=dc_branch_clock();
         point.game=env.game;point.root=meta.root;point.phase=b->phase;
         point.environment_rng=env.random_state;point.num_bots=env.num_bots;
-        point.depth=meta.depth;point.stage=stage;point.source_env=e;
+        point.depth=meta.depth;point.stage=stage;point.source_env=e;point.eligible_index=meta.eligible_seen;
+        auto& stats=b->stats;int ply=env.game.board.ply;
+        stats.capture_ply_sum+=ply;
+        stats.capture_bins[ply<24?0:ply<32?1:ply<48?2:3]++;
+        if(meta.last_capture_at) {
+            int gap=meta.eligible_seen-meta.last_capture_at;
+            stats.capture_gap_sum+=gap;stats.capture_gap_count++;stats.capture_adjacent+=gap==1;
+        }else {stats.capture_first_ply_sum+=ply;stats.capture_first_count++;}
+        meta.last_capture_at=meta.eligible_seen;
         for(int side=0;side<2;side++) {
             point.colors[side]=env.agent_color[side];point.policies[side]=env.agents[side].policy;
             point.policy_version[side]=dc_branch_policy_version(p,point.policies[side]);
@@ -610,6 +649,18 @@ static void dc_branch_log(PuffeRL* p,Dict* log) {
     dict_set(log,"branch/capture_probability",b->capture_probability);
     dict_set(log,"branch/max_captures_per_stage",b->max_captures_per_stage);
     dict_set(log,"branch/max_captures_per_game",b->max_captures_per_game);
+    dict_set(log,"branch/capture_interval_min",b->capture_interval_min);
+    dict_set(log,"branch/capture_interval_max",b->capture_interval_max);
+    double captures=s.generated[1]+s.generated[2];
+    dict_set(log,"branch/capture_mean_ply",captures?s.capture_ply_sum/captures:0);
+    dict_set(log,"branch/capture_first_mean_ply",s.capture_first_count?(double)s.capture_first_ply_sum/s.capture_first_count:0);
+    dict_set(log,"branch/capture_mean_eligible_gap",s.capture_gap_count?(double)s.capture_gap_sum/s.capture_gap_count:0);
+    dict_set(log,"branch/capture_adjacent_fraction",s.capture_gap_count?(double)s.capture_adjacent/s.capture_gap_count:0);
+    const char* capture_names[]={"before_24","24_to_31","32_to_47","48_plus"};
+    for(int i=0;i<4;i++) {
+        char key[128];snprintf(key,sizeof(key),"branch/capture_ply_%s_fraction",capture_names[i]);
+        dict_set(log,key,captures?s.capture_bins[i]/captures:0);
+    }
     for(int color=0;color<2;color++) for(int turn=0;turn<2;turn++) {
         char key[128];snprintf(key,sizeof(key),"branch/generated_%s_%s_to_move",color?"black":"white",turn?"black":"white");
         dict_set(log,key,s.generated_colors[color][turn]);
