@@ -1,0 +1,43 @@
+#!/orcd/home/002/jumeng/gravel-road/.venv/bin/python
+"""Launch the pinned native trainer with this league's fixed engine curriculum.
+
+Existing managers can opt in by changing only worker.trainer at a saved
+checkpoint. Their architecture, observation, PPO and checkpoint arguments pass
+through unchanged. The eight neural promotion opponents remain unchanged.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+
+def configuration(arguments):
+    callback=next((a.split('=',1)[1] for a in arguments if a.startswith('--selfplay.checkpoint_callback_state=')),None)
+    if callback is None:raise ValueError('Engine curriculum requires a shared worker checkpoint state')
+    state=Path(callback).resolve().parents[1]
+    settings=json.loads((state/'registry.json').read_text())['engine_opponent']
+    if not 0<=settings['share']<=.2:raise ValueError('Engine share must be in [0, .2]')
+    if not 0<=settings['move_probability']<=1:raise ValueError('Invalid engine move probability')
+    for key in ('engine','trainer'):
+        if hashlib.sha256(Path(settings[key]).read_bytes()).hexdigest()!=settings[key+'_sha256']:
+            raise ValueError('Pinned engine curriculum file changed: '+key)
+    return settings
+
+
+def main():
+    args=sys.argv[1:];settings=configuration(args)
+    environment=dict(os.environ,DARKCHESS_ENGINE=settings['engine'],
+        DARKCHESS_ENGINE_NODES=str(settings['nodes']),DARKCHESS_ENGINE_DEPTH=str(settings['depth']),
+        DARKCHESS_ENGINE_SKILL=str(settings['skill']))
+    args+=['--env.random_opponent_percent='+str(settings['share']),'--env.bot_policy=3',
+           '--env.engine_move_probability='+str(settings['move_probability'])]
+    print(json.dumps(dict(event='fixed_engine_curriculum',opponent=settings['id'],
+        game_share=settings['share'],depth=settings['depth'],nodes=settings['nodes'],skill=settings['skill'],
+        engine_move_probability=settings['move_probability'],fallback='native fog tactical bot',
+        information='full board for engine; native fog observations for learner')),flush=True)
+    os.chdir(Path(__file__).resolve().parents[1])
+    os.execve(settings['trainer'],[settings['trainer'],*args],environment)
+
+
+if __name__=='__main__':main()

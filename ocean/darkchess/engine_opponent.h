@@ -1,0 +1,167 @@
+#pragma once
+#include "rules.h"
+
+// Privileged sparring opponent only. Never called by policy inference or used
+// to construct learner observations. One persistent local UCI engine per thread.
+#ifdef __linux__
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+extern char** environ;
+
+typedef struct {
+    int fd;
+    pid_t pid;
+    char buffer[8192];
+    size_t used;
+} DCUCI;
+static __thread DCUCI dc_uci_client={-1,0,{0},0};
+
+static double dc_engine_clock(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    return ts.tv_sec+ts.tv_nsec*1e-9;
+}
+
+static void dc_engine_close(void) {
+    DCUCI* c=&dc_uci_client;
+    if(c->fd>=0)close(c->fd);
+    if(c->pid>0) {
+        kill(c->pid,SIGKILL);
+        while(waitpid(c->pid,NULL,0)<0&&errno==EINTR){}
+    }
+    c->fd=-1;c->pid=0;c->used=0;
+}
+
+static int dc_engine_send(const char* message) {
+    size_t length=strlen(message),sent=0;
+    while(sent<length) {
+        ssize_t n=send(dc_uci_client.fd,message+sent,length-sent,MSG_NOSIGNAL);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0)return 0;
+        sent+=(size_t)n;
+    }
+    return 1;
+}
+
+static int dc_engine_line(char* output,size_t capacity,double deadline) {
+    DCUCI* c=&dc_uci_client;
+    for(;;) {
+        char* newline=(char*)memchr(c->buffer,'\n',c->used);
+        if(newline) {
+            size_t length=(size_t)(newline-c->buffer)+1;
+            if(length>=capacity)return 0;
+            memcpy(output,c->buffer,length);output[length]=0;
+            memmove(c->buffer,c->buffer+length,c->used-length);c->used-=length;
+            return 1;
+        }
+        int milliseconds=(int)((deadline-dc_engine_clock())*1000);
+        if(milliseconds<=0||c->used==sizeof(c->buffer))return 0;
+        struct pollfd poller={c->fd,POLLIN,0};
+        int ready=poll(&poller,1,milliseconds);
+        if(ready<0&&errno==EINTR)continue;
+        if(ready<=0)return 0;
+        ssize_t n=read(c->fd,c->buffer+c->used,sizeof(c->buffer)-c->used);
+        if(n<0&&errno==EINTR)continue;
+        if(n<=0)return 0;
+        c->used+=(size_t)n;
+    }
+}
+
+static int dc_engine_number(const char* key,int fallback,int maximum) {
+    const char* text=getenv(key);
+    if(!text)return fallback;
+    char* end=NULL;long value=strtol(text,&end,10);
+    assert(end&&!*end&&value>=0&&value<=maximum);
+    return (int)value;
+}
+
+static int dc_engine_start(void) {
+    DCUCI* c=&dc_uci_client;
+    if(c->fd>=0)return 1;
+    const char* path=getenv("DARKCHESS_ENGINE");
+    if(!path||!*path)return 0;
+    int sockets[2];
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,sockets))return 0;
+    fcntl(sockets[0],F_SETFD,FD_CLOEXEC);fcntl(sockets[1],F_SETFD,FD_CLOEXEC);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions,sockets[1],STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&actions,sockets[1],STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions,STDERR_FILENO,"/dev/null",O_WRONLY,0);
+    posix_spawn_file_actions_addclose(&actions,sockets[0]);
+    posix_spawn_file_actions_addclose(&actions,sockets[1]);
+    char* argv[]={(char*)path,NULL};
+    int error=posix_spawn(&c->pid,path,&actions,NULL,argv,environ);
+    posix_spawn_file_actions_destroy(&actions);close(sockets[1]);
+    if(error){close(sockets[0]);c->pid=0;return 0;}
+    c->fd=sockets[0];c->used=0;
+    char line[8192],settings[256];double deadline=dc_engine_clock()+3;
+    if(!dc_engine_send("uci\n"))return 0;
+    do {if(!dc_engine_line(line,sizeof(line),deadline))return 0;} while(strncmp(line,"uciok",5));
+    snprintf(settings,sizeof(settings),"setoption name Threads value 1\nsetoption name Hash value 1\n"
+        "setoption name Skill Level value %d\nsetoption name Minimum Thinking Time value 0\nisready\n",
+        dc_engine_number("DARKCHESS_ENGINE_SKILL",0,20));
+    if(!dc_engine_send(settings))return 0;
+    do {if(!dc_engine_line(line,sizeof(line),deadline))return 0;} while(strncmp(line,"readyok",7));
+    return 1;
+}
+
+static void dc_engine_fen(const DCBoard* board,char fen[128]) {
+    char* p=fen;const char* symbols=" PNBRQK";
+    for(int rank=7;rank>=0;rank--) {
+        int empty=0;
+        for(int file=0;file<8;file++) {
+            int piece=board->cells[rank*8+file];assert(abs(piece)<=DC_KING);
+            if(!piece){empty++;continue;}
+            if(empty){*p++=(char)('0'+empty);empty=0;}
+            char ch=symbols[abs(piece)];*p++=piece>0?ch:(char)(ch+'a'-'A');
+        }
+        if(empty)*p++=(char)('0'+empty);
+        if(rank)*p++='/';
+    }
+    *p++=' ';*p++=board->turn==1?'w':'b';*p++=' ';
+    if(!board->castling)*p++='-';
+    else for(int i=0;i<4;i++)if(board->castling&(1<<i))*p++="KQkq"[i];
+    *p++=' ';
+    if(board->ep<0)*p++='-';
+    else {*p++=(char)('a'+board->ep%8);*p++=(char)('1'+board->ep/8);}
+    snprintf(p,(size_t)(fen+128-p)," %d %d",board->halfmove,board->ply/2+1);
+}
+
+// -1: engine unavailable/protocol error; -2: standard terminal unsupported by
+// UCI. The environment handles either through its native referee and logs it.
+static int dc_engine_action(const DCBoard* board) {
+    DCMove moves[DC_MAX_MOVES];int count=dc_moves(board,board->turn,moves);
+    for(int i=0;i<count;i++)if(board->cells[moves[i].to]==-board->turn*DC_KING)
+        return dc_action(moves[i],board->turn);
+    if(!dc_engine_start()){dc_engine_close();return -1;}
+    char fen[128],command[256],line[8192],move[16];dc_engine_fen(board,fen);
+    int nodes=dc_engine_number("DARKCHESS_ENGINE_NODES",64,4096);
+    int depth=dc_engine_number("DARKCHESS_ENGINE_DEPTH",1,8);
+    assert(nodes>0&&depth>0);
+    snprintf(command,sizeof(command),"position fen %s\ngo depth %d nodes %d\n",fen,depth,nodes);
+    if(!dc_engine_send(command)){dc_engine_close();return -1;}
+    double deadline=dc_engine_clock()+.25;
+    for(;;) {
+        if(!dc_engine_line(line,sizeof(line),deadline)){dc_engine_close();return -1;}
+        if(sscanf(line,"bestmove %15s",move)!=1)continue;
+        if(!strcmp(move,"0000")||!strcmp(move,"(none)"))return -2;
+        for(int i=0;i<count;i++) {
+            char uci[6];dc_uci(moves[i],uci);
+            if(!strcmp(uci,move))return dc_action(moves[i],board->turn);
+        }
+        dc_engine_close();return -1;
+    }
+}
+#else
+static double dc_engine_clock(void){return 0;}
+static void dc_engine_close(void){}
+static int dc_engine_action(const DCBoard* board){(void)board;return -1;}
+#endif

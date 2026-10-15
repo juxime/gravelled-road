@@ -1,7 +1,11 @@
 #pragma once
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "rules.h"
 #include "reconstruction.h"
 #include "visible_safety.h"
+#include "engine_opponent.h"
 
 typedef float obs_t;
 #define PUF_HAS_BOT_POLICY
@@ -19,6 +23,8 @@ struct Log {
     float white_episodes, black_episodes, white_wins, black_wins;
     float white_steps, black_steps, white_active_steps, black_active_steps;
     float safety_removed;
+    float engine_moves,engine_seconds,engine_errors,engine_terminals;
+    float engine_episodes,engine_wins;
 };
 
 struct Env {
@@ -32,6 +38,7 @@ struct Env {
     int agent_color[2], num_bots, bot_policy, max_plies;
     float random_opponent_percent;
     float learner_black_percent;
+    float engine_move_probability;
     int visible_king_safety;
 };
 
@@ -97,24 +104,37 @@ void puf_init(Env* env, Dict* kwargs) {
         ?dict_get(kwargs,"learner_black_percent"):0.5f;
     env->visible_king_safety=dict_find(kwargs,"visible_king_safety")
         ?dict_get(kwargs,"visible_king_safety")!=0:0;
+    env->engine_move_probability=dict_find(kwargs,"engine_move_probability")
+        ?dict_get(kwargs,"engine_move_probability"):1;
+    assert(isfinite(env->engine_move_probability)&&env->engine_move_probability>=0&&env->engine_move_probability<=1);
     assert(isfinite(env->learner_black_percent)&&env->learner_black_percent>=0&&env->learner_black_percent<=1);
     assert(isfinite(env->random_opponent_percent) && env->random_opponent_percent >= 0
         && env->random_opponent_percent <= 1);
     assert((env->num_agents == 2 && env->num_bots == 0)
         || (env->num_agents == 1 && env->num_bots == 1));
     assert(env->max_plies > 0 && env->max_plies <= DC_MAX_PLIES);
-    assert(env->bot_policy >= 1 && env->bot_policy <= 2);
+    assert(env->bot_policy >= 1 && env->bot_policy <= 3);
     env->random_state = ((uint64_t)(unsigned int)dict_get(kwargs, "seed") << 32) | env->rng;
     env->agents[0].policy = 0;
     env->agents[1].policy = 1;
 }
 
 void puf_set_bot_policy(Env* env, int bot_policy) {
-    assert(bot_policy >= 1 && bot_policy <= 2);
+    assert(bot_policy >= 1 && bot_policy <= 3);
     env->bot_policy = bot_policy;
 }
 
 static int dc_bot_action(Env* env) {
+    if(env->bot_policy==3&&(env->engine_move_probability>=1||
+            (double)(dc_random(&env->random_state)>>11)*0x1.0p-53<env->engine_move_probability)) {
+        double began=dc_engine_clock();
+        int action=dc_engine_action(&env->game.board);
+        env->log.engine_moves++;env->log.engine_seconds+=(float)(dc_engine_clock()-began);
+        if(action>=0)return action;
+        env->log.engine_errors+=action==-1;env->log.engine_terminals+=action==-2;
+        // UCI cannot express every native terminal or fog-rule move. Continue
+        // through the native referee using the existing fog tactical fallback.
+    }
     // Bots have exactly the same fogged board as the policy. They do not search
     // the full training state to detect hidden threats.
     DCBoard view_board = env->game.board;
@@ -183,6 +203,9 @@ void puf_step(Env* env) {
     }
     if (board->done) {
         int result = board->winner * env->agent_color[0];
+        if(env->num_bots&&env->bot_policy==3) {
+            env->log.engine_episodes++;env->log.engine_wins+=result>0;
+        }
         env->log.perf += (result + 1) * 0.5f;
         env->log.score += result;
         env->log.episode_return += result;
@@ -222,6 +245,11 @@ void puf_log(Log* log, Dict* out) {
     float steps=log->white_steps+log->black_steps;
     dict_set(out,"black_transition_fraction",steps?log->black_steps/steps:0);
     dict_set(out,"safety_removed_per_game",log->safety_removed);
+    dict_set(out,"engine_win_rate",log->engine_episodes?log->engine_wins/log->engine_episodes:0);
+    dict_set(out,"engine_episode_fraction",episodes?log->engine_episodes/episodes:0);
+    dict_set(out,"engine_milliseconds_per_move",log->engine_moves?1000*log->engine_seconds/log->engine_moves:0);
+    dict_set(out,"engine_errors_per_move",log->engine_moves?log->engine_errors/log->engine_moves:0);
+    dict_set(out,"engine_native_terminals_per_move",log->engine_moves?log->engine_terminals/log->engine_moves:0);
 }
 
 void puf_render(Env* env) {
