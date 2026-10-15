@@ -4,6 +4,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -79,6 +80,48 @@ class FreshLc0Tests(unittest.TestCase):
         self.assertFalse(fresh.expert_bad(reference,dict(human_accuracy=.315,human_ce=2.55)))
         self.assertTrue(fresh.expert_bad(reference,dict(human_accuracy=.299,human_ce=2.5)))
         self.assertTrue(fresh.expert_bad(reference,dict(human_accuracy=.33,human_ce=2.76)))
+
+    def test_guard_stops_after_two_drops_and_returns_safe_weights(self):
+        torch.set_num_threads(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);source=folder/'start.bin'
+            fresh.Student(hidden=8,layers=2,reconstruction=True).save_native(source)
+            for name in ('engine','network','old.jsonl'):(folder/name).write_text('' if name.endswith('jsonl') else name)
+            expert_folder=folder/'experts';expert_folder.mkdir()
+            (expert_folder/'manifest.json').write_text(json.dumps(dict(sequences=[dict(split='validation',human_labels=1)])))
+            seq=dict(observations=torch.randn(4,899),teacher=torch.tensor([2,3,2,3]),
+                human=torch.full((4,),fresh.IGNORE),legal=torch.ones(4,fresh.ACTIONS,dtype=torch.bool),
+                board_targets=torch.full((4,64),2))
+            experts=[{**seq,'human':torch.tensor([2,3,2,3])}]
+            expert_checks=[0]
+            def metric(model, sequences, *unused):
+                result=dict(teacher_ce=2.,teacher_accuracy=.2,teacher_n=4)
+                if sequences is experts:
+                    expert_checks[0]+=1
+                    # Reference, initial check, then two consecutive regressions.
+                    result.update(human_ce=2.,human_accuracy=.32 if expert_checks[0]<=2 else .28)
+                return result
+            args=SimpleNamespace(weights=source,experts=expert_folder,previous_cache=folder/'old.jsonl',
+                engine=folder/'engine',network=folder/'network',folder=folder/'run',device='cpu',
+                seed=1,seconds=100,batch_games=1,max_plies=4,validation_games=1,validate_labels=1,
+                learning_rate=.0006,final_learning_rate=.0001,reconstruction_lambda=.1,
+                expert_accuracy_drop=.02,expert_ce_increase=.1,expert_patience=2,target_accuracy=.8)
+            student=fresh.Student
+            engine=SimpleNamespace(quit=lambda:None)
+            with patch.object(fresh.chess.engine.SimpleEngine,'popen_uci',return_value=engine),\
+                 patch.object(fresh,'load_sequences',return_value=experts),\
+                 patch.object(fresh,'Student',side_effect=lambda **kw:student(hidden=8,layers=2,**kw)),\
+                 patch.object(fresh,'score',side_effect=metric),\
+                 patch.object(fresh,'generate_game',return_value=([seq],dict(fresh=4,queries=4))),\
+                 patch('builtins.print'):
+                fresh.train(args)
+            result=json.loads((args.folder/'result.json').read_text())
+            self.assertEqual(result['stop_reason'],'expert_consistency_guard')
+            self.assertEqual(result['updates'],2)
+            self.assertEqual(result['best_update'],0)
+            self.assertEqual(result['sha256'],fresh.digest(source))
+            self.assertEqual(result['head_sha256'],fresh.digest(Path(str(source)+'.recon')))
+            self.assertFalse(result['target_reached'])
 
 
 if __name__=='__main__':unittest.main()
