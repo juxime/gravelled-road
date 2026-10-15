@@ -33,11 +33,21 @@ def main():
     if settings.get('curriculum_file'):
         environment['DARKCHESS_ENGINE_CURRICULUM_FILE']=settings['curriculum_file']
     args+=['--env.random_opponent_percent='+str(settings['share']),'--env.bot_policy=3',
-           '--env.engine_move_probability='+str(settings['move_probability'])]
+           '--env.engine_move_probability='+str(settings['move_probability']),
+           '--env.engine_skill='+str(settings['skill']),
+           '--env.engine_neural_fallback='+str(int(bool(settings.get('foundation'))))]
+    if settings.get('cycle_enabled') and settings.get('foundation'):
+        args+=['--vec.num_policies=10','--vec.engine_sparring_share='+str(settings['share'])]
     print(json.dumps(dict(event='fixed_engine_curriculum',opponent=settings['id'],
         game_share=settings['share'],depth=settings['depth'],nodes=settings['nodes'],skill=settings['skill'],
-        engine_move_probability=settings['move_probability'],fallback='native fog tactical bot',
+        engine_move_probability=settings['move_probability'],fallback=settings.get('fallback','native fog tactical bot'),
         information='full board for engine; native fog observations for learner')),flush=True)
+    callback=next(a.split('=',1)[1] for a in args if a.startswith('--selfplay.checkpoint_callback_state='))
+    runtime=Path(callback)/'engine-runtime.json'
+    temporary=runtime.with_suffix('.tmp')
+    temporary.write_text(json.dumps(dict(pid=os.getpid(),policies=10 if settings.get('foundation') else 9,
+        trainer_sha256=settings['trainer_sha256'],cycle=settings.get('cycle',0)))+'\n')
+    temporary.replace(runtime)
     os.chdir(Path(__file__).resolve().parents[1])
     os.execve(settings['trainer'],[settings['trainer'],*args],environment)
 

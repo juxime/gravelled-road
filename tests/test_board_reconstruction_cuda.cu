@@ -168,6 +168,50 @@ static void test_async_target_slots_and_carry() {
     puts("Async target/observation alignment, slot isolation and recurrent carry passed");
 }
 
+
+static void test_hybrid_sparring_layout_and_recurrent_carry() {
+    Ini ini = {};
+    puf_ini_load_env(&ini,"darkchess",0,nullptr);
+    const char* options[][2]={
+        {"auxiliary.board_reconstruction","0"},{"base.async","0"},{"base.cudagraphs","1"},
+        {"env.num_agents","2"},{"env.num_bots","0"},{"env.bot_policy","3"},
+        {"env.engine_move_probability","0"},{"env.engine_neural_fallback","1"},
+        {"env.random_opponent_percent","0.15"},
+        {"selfplay.enabled","0"},{"vec.num_policies","10"},{"vec.hist_policy_percent","1"},
+        {"vec.league_layout","1"},{"vec.engine_sparring_share","0.15"},
+        {"vec.total_agents","512"},{"vec.num_buffers","2"},{"vec.num_threads","2"},
+        {"vec.hist_policy_hidden_size","64"},{"vec.hist_policy_num_layers","1"},
+        {"policy.hidden_size","64"},{"policy.num_layers","1"},
+        {"train.horizon","8"},{"train.minibatch_size","256"}};
+    for(auto& item:options)puf_ini_put(&ini,item[0],item[1]);
+    TrainContext context={.rank=0,.world_size=1,.gpu_id=0,.artifact_owner=1};
+    PuffeRL* p=create_pufferl(&ini,&context);
+    assert(p->num_policies==10);
+    assert(p->vec->policy_layout[1]==128);
+    assert(p->vec->policy_layout[10]-p->vec->policy_layout[9]==19);
+    for(int e=0;e<p->vec->size;e++) {
+        Env* env=&p->vec->envs[e];
+        bool sparring=env->agents[1].policy==9;
+        for(int episode=0;episode<4;episode++) {
+            puf_reset(env);
+            assert(env->num_bots==sparring);
+        }
+    }
+    env_restart(p);  // Upload observations after the manual reset assertions.
+    uint64_t frozen=policy_parameter_hash(&p->policies[9]);
+    rollouts(p);
+    Prec st=p->policies[9].buffer_states[0];
+    std::vector<float> carry(numel(st.shape));
+    checked_copy(carry.data(),st.data,carry.size()*sizeof(float),cudaMemcpyDeviceToHost);
+    bool nonzero=false;for(float value:carry)nonzero|=value!=0;
+    assert(nonzero && "Frozen baseline RNN did not advance during sparring");
+    train_impl(p,NULL);
+    assert(policy_parameter_hash(&p->policies[9])==frozen);
+    for(int e=0;e<p->vec->size;e++)assert(p->vec->envs[e].log.invalids==0);
+    close_pufferl(p);
+    puts("Hybrid layout retains eight neural opponents, fixed sparring lanes, frozen weights and recurrent carry");
+}
+
 int main() {
     assert(!USE_BF16 && "Compile this analytic test with -DPRECISION_FLOAT");
     assert(cudaSetDevice(0) == cudaSuccess);
@@ -175,5 +219,6 @@ int main() {
     test_loss_mask_and_empty_batch();
     test_recurrent_gradient_and_boundaries();
     test_async_target_slots_and_carry();
+    test_hybrid_sparring_layout_and_recurrent_carry();
     puts("Board reconstruction CUDA tests passed");
 }

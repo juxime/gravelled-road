@@ -24,7 +24,7 @@ class EngineLauncherTests(unittest.TestCase):
                 launch.main()
             binary,command,environment=execute.call_args.args
             self.assertEqual(binary,settings['trainer']);self.assertEqual(command[1:1+len(args)],args)
-            self.assertEqual(command[-3:],['--env.random_opponent_percent=0.05','--env.bot_policy=3','--env.engine_move_probability=0.1'])
+            self.assertEqual(command[-5:],['--env.random_opponent_percent=0.05','--env.bot_policy=3','--env.engine_move_probability=0.1','--env.engine_skill=0','--env.engine_neural_fallback=0'])
             self.assertEqual(environment['DARKCHESS_ENGINE'],settings['engine'])
             Path(settings['engine']).write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError,'changed'):launch.configuration(args)

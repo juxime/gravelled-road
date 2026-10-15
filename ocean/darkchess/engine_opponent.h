@@ -18,10 +18,11 @@ extern char** environ;
 typedef struct {
     int fd;
     pid_t pid;
+    int skill;
     char buffer[8192];
     size_t used;
 } DCUCI;
-static __thread DCUCI dc_uci_client={-1,0,{0},0};
+static __thread DCUCI dc_uci_client={-1,0,-1,{0},0};
 
 static double dc_engine_clock(void) {
     struct timespec ts;
@@ -31,26 +32,33 @@ static double dc_engine_clock(void) {
 
 // Reload once per second per environment thread, then apply only on new games.
 // The shared controller atomically replaces this tiny, non-secret settings file.
-static int dc_engine_curriculum(float* share,float* advice) {
+static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neural_fallback) {
     static __thread double checked=-2;
     static __thread int valid=0;
     static __thread float cached_share=0,cached_advice=0;
+    static __thread int cached_skill=-1,cached_fallback=0;
     const char* path=getenv("DARKCHESS_ENGINE_CURRICULUM_FILE");
     if(!path||!*path)return 0;
     double now=dc_engine_clock();
     if(now-checked>=1) {
         checked=now;FILE* file=fopen(path,"r");
         if(file) {
-            int level;float next_share,next_advice;
-            if(fscanf(file,"%d %f %f",&level,&next_share,&next_advice)==3&&level>=0
+            int level,next_skill=-1,next_fallback=0;float next_share,next_advice;
+            char line[256];
+            int fields=fgets(line,sizeof(line),file)?sscanf(line,"%d %f %f %d %d",&level,&next_share,&next_advice,&next_skill,&next_fallback):0;
+            if((fields==3||fields==5)&&level>=0
+                    &&next_skill>=-1&&next_skill<=20&&(next_fallback==0||next_fallback==1)
                     &&isfinite(next_share)&&next_share>=0&&next_share<=.2f
                     &&isfinite(next_advice)&&next_advice>=0&&next_advice<=1) {
-                cached_share=next_share;cached_advice=next_advice;valid=1;
+                cached_share=next_share;cached_advice=next_advice;
+                cached_skill=next_skill;cached_fallback=next_fallback;valid=1;
             }
             fclose(file);
         }
     }
-    if(valid){*share=cached_share;*advice=cached_advice;}
+    if(valid){*share=cached_share;*advice=cached_advice;
+        if(cached_skill>=0)*skill=cached_skill;
+        *neural_fallback=cached_fallback;}
     return valid;
 }
 
@@ -107,9 +115,16 @@ static int dc_engine_number(const char* key,int fallback,int maximum) {
     return (int)value;
 }
 
-static int dc_engine_start(void) {
+static int dc_engine_start(int skill) {
     DCUCI* c=&dc_uci_client;
-    if(c->fd>=0)return 1;
+    if(c->fd>=0) {
+        if(c->skill!=skill) {
+            char option[80];snprintf(option,sizeof(option),"setoption name Skill Level value %d\n",skill);
+            if(!dc_engine_send(option))return 0;
+            c->skill=skill;
+        }
+        return 1;
+    }
     const char* path=getenv("DARKCHESS_ENGINE");
     if(!path||!*path)return 0;
     int sockets[2];
@@ -132,7 +147,8 @@ static int dc_engine_start(void) {
     do {if(!dc_engine_line(line,sizeof(line),deadline))return 0;} while(strncmp(line,"uciok",5));
     snprintf(settings,sizeof(settings),"setoption name Threads value 1\nsetoption name Hash value 1\n"
         "setoption name Skill Level value %d\nsetoption name Minimum Thinking Time value 0\nisready\n",
-        dc_engine_number("DARKCHESS_ENGINE_SKILL",0,20));
+        skill);
+    c->skill=skill;
     if(!dc_engine_send(settings))return 0;
     do {if(!dc_engine_line(line,sizeof(line),deadline))return 0;} while(strncmp(line,"readyok",7));
     return 1;
@@ -162,11 +178,11 @@ static void dc_engine_fen(const DCBoard* board,char fen[128]) {
 
 // -1: engine unavailable/protocol error; -2: standard terminal unsupported by
 // UCI. The environment handles either through its native referee and logs it.
-static int dc_engine_action(const DCBoard* board) {
+static int dc_engine_action_at_skill(const DCBoard* board,int skill) {
     DCMove moves[DC_MAX_MOVES];int count=dc_moves(board,board->turn,moves);
     for(int i=0;i<count;i++)if(board->cells[moves[i].to]==-board->turn*DC_KING)
         return dc_action(moves[i],board->turn);
-    if(!dc_engine_start()){dc_engine_close();return -1;}
+    if(!dc_engine_start(skill)){dc_engine_close();return -1;}
     char fen[128],command[256],line[8192],move[16];dc_engine_fen(board,fen);
     int nodes=dc_engine_number("DARKCHESS_ENGINE_NODES",64,4096);
     int depth=dc_engine_number("DARKCHESS_ENGINE_DEPTH",1,8);
@@ -185,9 +201,13 @@ static int dc_engine_action(const DCBoard* board) {
         dc_engine_close();return -1;
     }
 }
+static int dc_engine_action(const DCBoard* board) {
+    return dc_engine_action_at_skill(board,dc_engine_number("DARKCHESS_ENGINE_SKILL",0,20));
+}
 #else
 static double dc_engine_clock(void){return 0;}
-static int dc_engine_curriculum(float* share,float* advice){(void)share;(void)advice;return 0;}
+static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neural_fallback){(void)share;(void)advice;(void)skill;(void)neural_fallback;return 0;}
 static void dc_engine_close(void){}
+static int dc_engine_action_at_skill(const DCBoard* board,int skill){(void)board;(void)skill;return -1;}
 static int dc_engine_action(const DCBoard* board){(void)board;return -1;}
 #endif

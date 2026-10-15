@@ -1149,15 +1149,20 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         }
 #ifdef PUFFER_DARKCHESS
         if (dict_get(vk, "league_layout")) {
-            assert(vec->num_policies == 9 && frozen_start == 0 && env_count >= 16);
+            float sparring_share=dict_get(vk,"engine_sparring_share");
+            int sparring=sparring_share>0?(int)roundf(sparring_share*env_count):0;
+            assert(frozen_start==0 && env_count>=16 && sparring_share>=0 && sparring_share<=.2f);
+            assert(vec->num_policies==(sparring?10:9));
+            int neural_count=env_count-sparring;
             for (int e = 0; e < env_count; e++) {
                 Env* eptr = &vec->envs[env_start + e];
                 assert(eptr->num_agents == 2);
                 // Fixed tensor layout: half the neural games face the newest
                 // frozen bot; the remaining seven slots share the other half.
-                int half = env_count / 2;
-                eptr->agents[1].policy = e < half ? 1
-                    : 2 + (e - half) * 7 / (env_count - half);
+                int half = neural_count / 2;
+                eptr->agents[1].policy = e>=neural_count?9:(e < half ? 1
+                    : 2 + (e - half) * 7 / (neural_count - half));
+                if(sparring)eptr->fixed_sparring_mode=e>=neural_count?1:-1;
             }
         }
 #endif
@@ -2950,7 +2955,7 @@ static DCLeagueResult darkchess_league_eval(Ini* ini, const char* weights, const
 #define EVAL_SCORE 1
 #define EVAL_MATCH 2
 
-#define SELFPLAY_MAX_HIST 8
+#define SELFPLAY_MAX_HIST 9
 #define SELFPLAY_MAX_LADDER 16
 #define SELFPLAY_PATH_MAX 4096
 // One historical opponent ↔ policies[policy_idx] (env tag == policy_idx).

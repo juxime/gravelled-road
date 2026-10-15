@@ -8,7 +8,7 @@ Engine replies are checked against native moves; an engine error or unsupported
 standard terminal falls back to the tactical bot and increments diagnostics.
 One UCI process is reused per environment thread. Linux/POSIX builds are needed.
 
-The live curriculum uses this opponent in 10% of episode starts. Stockfish initially advises
+The live curriculum uses this opponent in 15% of episode starts. Stockfish initially advises
 10% of its moves at skill 0, depth 1, at most 64 requested search nodes; the other
 moves use the tactical bot. There is no uniform-random opponent. The eight neural
 opponents keep their existing relative sampling weights. Promotion remains 90%
@@ -29,8 +29,8 @@ At least 90% wins triggers 512 independent confirmation games; at least 90%
 wins there qualifies the learner. Draws do not count as wins. Incomplete,
 unbalanced, invalid-action or engine-error results cannot qualify. Any learner
 can advance the shared opponent's Stockfish advice probability by ten percentage
-points: 10%, 20%, ..., 100%. Search depth, node budget and skill stay fixed.
-Concurrent successes against the same level advance it once. The 10% episode
+points up to 60%. Search depth and node budget stay fixed.
+Concurrent successes against the same level advance it once. The 15% sparring
 share stays fixed, and the neural pool and its promotion gate are unchanged.
 
 The controller atomically publishes a tiny settings file; each environment thread
@@ -38,7 +38,7 @@ checks it at most once per second. Each game adopts its difficulty and sampling
 share on reset, never in the middle of a game. Difficulty increases do not
 restart trainers, reset recurrent memory, or discard optimizer state. Optional
 engine evaluation failures are recorded without stopping PPO. Reports and
-curriculum history survive restarts. At full advice frequency, advancement stops.
+curriculum history survive restarts. At 60% advice, another confirmed qualification starts the next cycle.
 
 The native metrics include learner win rate against this opponent, the actual
 engine episode fraction, milliseconds per UCI move, protocol errors and native
@@ -76,3 +76,39 @@ No neural weights are required. Keep the release source and `Copying.txt`
 Tests cover UCI protocol, FEN, legal move conversion, unchanged fog observations,
 missing-engine detection and preservation of training arguments. The standalone
 benchmark supports paired seeds and separate white/black results.
+
+## Overnight baseline refresh cycles
+
+When any PPO learner confirms at least 90% wins against 60% Stockfish advice,
+the shared controller copies the latest completed baseline checkpoint into an
+immutable, hashed `engine_foundations/cycleNNNN.bin`. Its policy replaces the
+handcrafted fallback, advice returns to 10%, and Stockfish Skill Level increases
+by two (0 to 2 initially). Each following qualification raises advice by ten
+percentage points up to 60%; another success there repeats the cycle with the
+latest saved baseline. Skill Level tops out at 20, where the curriculum holds
+rather than silently claiming a further increase. Depth 1, requested nodes 64,
+Hash 1 MB and Threads 1 remain unchanged. Skill changes reduce the engine's
+intentional move-selection handicap, rather than adding search work.
+
+The first cycle switches at saved checkpoints to a ten-policy layout: the same
+eight frozen neural pool members plus one frozen sparring baseline. This one-time
+infrastructure restart preserves model/head, steps and exploration schedule but
+starts a fresh native optimizer. Later cycles hot-load their foundation at existing
+checkpoints, with optimizer state preserved. A changed frozen policy resets games
+and recurrent states at that safe boundary, as existing pool updates already do.
+
+To avoid an extra full network forward, about 15% of parallel game lanes use the
+frozen baseline, replacing the historical-policy inference already performed for
+those lanes. The other 85% retain the eight-bot relative sampling distribution.
+This makes 15% a share of game lanes/training transitions; completed-game fractions
+can differ with game length and remain logged. The baseline receives only its fog
+observations on every ply, even when Stockfish overrides its proposed move. Its
+recurrent memory therefore remains consistent. No privileged board enters either
+neural policy. The learner trains on its resulting games as normal.
+
+A 256-game paired-colour pilot at 60% advice took 0.196 versus 0.193 ms per engine
+call for skill 0 versus 2 with tactical fallback; with neural fallback it took
+0.198 versus 0.193 ms. The baseline won 52.3% versus 47.3% in the tactical pair,
+and 40.2% versus 34.4% in the neural pair. These small stochastic pilots suggest
+an incremental challenge, not a calibrated Elo gain. All four had zero engine
+errors and zero invalid actions. See `logs/overnight_cycle_20261015/`.

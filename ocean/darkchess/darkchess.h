@@ -40,6 +40,7 @@ struct Env {
     float learner_black_percent;
     float engine_move_probability;
     int visible_king_safety;
+    int engine_skill,engine_neural_fallback,fixed_sparring_mode;
 };
 
 static void dc_write_observations(Env* env) {
@@ -72,7 +73,8 @@ static void dc_write_observations(Env* env) {
 static void dc_new_episode(Env* env) {
     dc_reset(&env->game);
     if(env->bot_policy==3)
-        dc_engine_curriculum(&env->random_opponent_percent,&env->engine_move_probability);
+        dc_engine_curriculum(&env->random_opponent_percent,&env->engine_move_probability,
+            &env->engine_skill,&env->engine_neural_fallback);
     // Alternate randomly by episode, including historical-opponent games.
     uint64_t color_draw=dc_random(&env->random_state);
     // Preserve the original RNG path exactly for the default 50/50 curriculum.
@@ -83,6 +85,7 @@ static void dc_new_episode(Env* env) {
     if (env->num_agents == 2 && env->random_opponent_percent > 0)
         env->num_bots = (double)(dc_random(&env->random_state) >> 11) * 0x1.0p-53
             < env->random_opponent_percent;
+    if(env->fixed_sparring_mode)env->num_bots=env->fixed_sparring_mode>0;
     dc_write_observations(env);
 }
 
@@ -98,6 +101,9 @@ void puf_reset(Env* env) {
 void puf_init(Env* env, Dict* kwargs) {
     env->num_agents = (int)dict_get(kwargs, "num_agents");
     env->num_bots = (int)dict_get(kwargs, "num_bots");
+    env->fixed_sparring_mode=0;
+    env->engine_skill=(int)dict_get(kwargs,"engine_skill");
+    env->engine_neural_fallback=(int)dict_get(kwargs,"engine_neural_fallback");
     env->bot_policy = (int)dict_get(kwargs, "bot_policy");
     env->max_plies = (int)dict_get(kwargs, "max_plies");
     env->random_opponent_percent = dict_find(kwargs, "random_opponent_percent")
@@ -130,12 +136,18 @@ static int dc_bot_action(Env* env) {
     if(env->bot_policy==3&&(env->engine_move_probability>=1||
             (double)(dc_random(&env->random_state)>>11)*0x1.0p-53<env->engine_move_probability)) {
         double began=dc_engine_clock();
-        int action=dc_engine_action(&env->game.board);
+        int action=dc_engine_action_at_skill(&env->game.board,env->engine_skill);
         env->log.engine_moves++;env->log.engine_seconds+=(float)(dc_engine_clock()-began);
         if(action>=0)return action;
         env->log.engine_errors+=action==-1;env->log.engine_terminals+=action==-2;
         // UCI cannot express every native terminal or fog-rule move. Continue
-        // through the native referee using the existing fog tactical fallback.
+        // through the native referee using the configured fog-only fallback.
+    }
+    if(env->bot_policy==3&&env->engine_neural_fallback) {
+        // This action comes from the dedicated frozen baseline GPU policy. Its
+        // recurrent state observes every ply, including Stockfish overrides.
+        float raw=env->agents[1].actions[0];
+        return isfinite(raw)&&raw>=0&&raw<DC_ACTIONS&&raw==floorf(raw)?(int)raw:-1;
     }
     // The tactical fallback sees the same fogged board as the policy.
     DCBoard view_board = env->game.board;

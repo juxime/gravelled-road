@@ -16,6 +16,8 @@ int main(void) {
     dc_engine_fen(&game.board,fen);assert(strstr(fen," b KQkq "));
     action=dc_engine_action(&game.board);assert(action>=0);
     assert(dc_step(&game,action,10000)>=0);
+    assert(dc_engine_action_at_skill(&game.board,2)>=0&&dc_uci_client.skill==2);
+    assert(dc_engine_action_at_skill(&game.board,0)>=0&&dc_uci_client.skill==0);
     dc_engine_close();
     // An unavailable engine is detectable and never becomes a random policy.
     setenv("DARKCHESS_ENGINE","/nonexistent/darkchess-engine",1);
@@ -24,12 +26,18 @@ int main(void) {
     int fd=mkstemp(settings);assert(fd>=0);FILE* file=fdopen(fd,"w");
     fputs("0 0.1 0.2\n",file);fclose(file);
     setenv("DARKCHESS_ENGINE_CURRICULUM_FILE",settings,1);
-    float share=.05f,advice=.1f;
-    assert(dc_engine_curriculum(&share,&advice)&&fabsf(share-.1f)<1e-6f&&fabsf(advice-.2f)<1e-6f);
+    float share=.05f,advice=.1f;int skill=0,neural=0;
+    assert(dc_engine_curriculum(&share,&advice,&skill,&neural)&&fabsf(share-.1f)<1e-6f&&fabsf(advice-.2f)<1e-6f);
     file=fopen(settings,"w");fputs("1 0.1 0.3\n",file);fclose(file);
-    assert(dc_engine_curriculum(&share,&advice)&&fabsf(advice-.2f)<1e-6f);
+    assert(dc_engine_curriculum(&share,&advice,&skill,&neural)&&fabsf(advice-.2f)<1e-6f);
     struct timespec delay={1,50000000};nanosleep(&delay,NULL);
-    assert(dc_engine_curriculum(&share,&advice)&&fabsf(advice-.3f)<1e-6f);
+    assert(dc_engine_curriculum(&share,&advice,&skill,&neural)&&fabsf(advice-.3f)<1e-6f);
+    file=fopen(settings,"w");fputs("2 0.15 0.1 2 1\n",file);fclose(file);
+    nanosleep(&delay,NULL);
+    assert(dc_engine_curriculum(&share,&advice,&skill,&neural)&&skill==2&&neural==1);
+    Env env={0};env.bot_policy=3;env.engine_move_probability=0;env.engine_neural_fallback=1;
+    env.game=game;float neural_action=(float)action;env.agents[1].actions=&neural_action;
+    assert(dc_bot_action(&env)==action);
     unlink(settings);unsetenv("DARKCHESS_ENGINE_CURRICULUM_FILE");
     puts("engine protocol, native legality, immutable learner observation: OK");
 }
