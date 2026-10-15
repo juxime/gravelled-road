@@ -18,6 +18,50 @@ from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_completed_pretraining_replaces_only_paused_slot_and_preserves_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            directory=folder/'workers/branching';directory.mkdir(parents=True)
+            old=folder/'old.bin';old.write_bytes(b'original branch')
+            source=folder/'pretrained.bin';source.write_bytes(b'new reconstruction')
+            Path(str(source)+'.recon').write_bytes(b'head')
+            result=folder/'result.json'
+            atomic_json(result,dict(status='complete',weights=str(source),sha256=digest(source),updates=200))
+            plan=dict(id='expert-test',result=str(result),entropy_epoch=123,command=['must-not-run'],cwd=str(folder))
+            worker=self.worker('branching');worker.update(latest_weights=str(old),pretraining=plan,pool_version=0,trainer='native')
+            atomic_json(directory/'worker.json',worker);(directory/'STOP').write_text('pretraining:expert-test\n')
+            with patch.object(shared.subprocess,'run') as run:
+                shared.complete_pretraining(folder,'branching',plan)
+            run.assert_not_called()
+            replacement=json.loads((directory/'worker.json').read_text())
+            self.assertEqual(replacement['algorithm'],'reconstruction')
+            self.assertEqual(replacement['reconstruction_lambda'],.1)
+            self.assertEqual(replacement['entropy_schedule_epoch'],123)
+            self.assertEqual(replacement['total_steps'],0)
+            self.assertFalse((directory/'STOP').exists())
+            self.assertEqual((Path(replacement['replacement_backup'])/'paused-branching.bin').read_bytes(),b'original branch')
+            self.assertEqual(Path(replacement['latest_weights']).read_bytes(),b'new reconstruction')
+            self.assertEqual(shared.load(folder)['pool'],state['pool'])
+
+    def test_pretrained_reconstruction_reuses_slot_without_branching(self):
+        worker=self.worker('branching')
+        worker.update(algorithm='reconstruction',variant='pretrained_reconstruction',reconstruction_lambda=.1)
+        options=shared.training_options(Path('/tmp/tuning'),worker,dict(hidden=512,layers=4),131072)
+        self.assertEqual(options['auxiliary.board_reconstruction'],1)
+        self.assertEqual(options['branching.enabled'],0)
+        self.assertEqual(options['train.reconstruction_lambda'],.1)
+        self.assertEqual(options['base.run_id'],'pretrained_reconstruction_000001')
+        self.assertEqual(options['selfplay.checkpoint_callback_state'],Path('/tmp/tuning/workers/branching'))
+        self.assertEqual(options['base.reset_every_horizon'],0)
+
+    def test_replacement_counts_as_its_slot_in_pool_coverage(self):
+        archive=[dict(id=str(i),method='baseline') for i in range(8)]
+        archive[0].update(method='branching')
+        archive[-1].update(method='pretrained_reconstruction',slot='branching')
+        selected=shared.select_pool(archive,73)
+        self.assertEqual(len(selected),8)
+        self.assertIn(archive[-1],selected[:4])
+
     def test_learning_rate_and_entropy_phase_are_explicit_on_resume(self):
         worker=self.worker('baseline')
         worker['entropy_schedule_epoch']=19920

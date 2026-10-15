@@ -237,3 +237,19 @@ regressions passed with the new copy path: both memories, recorded policy
 probabilities/values, finite-difference gradients, version expiry and color
 checks. CUDA graph launch errors were observed in the initial packed deployment;
 the running configuration uses one buffer per learner and no CUDA graphs.
+# Reconstruction pretraining replacement (October 15, 2026)
+
+The branching learner is paused at a durable checkpoint. Its legacy CPU/worker
+slot runs the authorized expert-data preparation and six-hour-capped CUDA
+imitation phase from `experiments/offline-imitation`. The plan is persisted in
+that worker's `pretraining` field, so a new group process after allocation
+requeue resumes the phase before launching PPO. The other two learners continue.
+
+On successful completion, the manager backs up the previous branching worker
+and weights, copies the selected policy plus `.recon` head, and starts a new
+`pretrained_reconstruction` learner in the same slot. Algorithm and slot are
+separate: the replacement uses reconstruction lambda 0.1, learning rate 0.0006,
+and no trajectory branching. Its PPO counters start fresh and its exploration
+schedule continues from the reconstruction initialization. It uses the same
+shared pool and 90% promotion rules. Immutable archives identify the new variant
+while their `slot` field preserves sampler coverage of the three live workers.

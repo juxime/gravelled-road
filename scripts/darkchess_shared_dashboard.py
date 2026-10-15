@@ -39,7 +39,8 @@ def snapshot(folder, include_gpu=True):
             metrics=records[-1]['metrics'] if records else {}
         else:metrics={}
         history=[]
-        for path in sorted((directory/'metrics').glob('*.eval.jsonl')):
+        history_glob=worker['variant']+'_*.eval.jsonl' if worker.get('variant') else '*.eval.jsonl'
+        for path in sorted((directory/'metrics').glob(history_glob)):
             for record in lines(path):
                 m=record['metrics']
                 history.append({'at':record['wall_time'],'steps':m['agent_steps'],
@@ -47,7 +48,9 @@ def snapshot(folder, include_gpu=True):
                     'version':m.get('eval/pool_version',m['shared/pool_version'])})
         workers[method]={'status':worker['status'],'host':worker.get('host'),
             'job':worker.get('job'),'steps':max(worker['total_steps'],worker['run_base_steps']+metrics.get('agent_steps',0)),
-            'metrics':metrics,'history':history[-500:], 'last':worker.get('last_evaluation')}
+            'metrics':metrics,'history':history[-500:], 'last':worker.get('last_evaluation'),
+            'algorithm':worker.get('algorithm',method),'variant':worker.get('variant',method),
+            'displayName':worker.get('display_name')}
     gpu=''
     if include_gpu:
         try:

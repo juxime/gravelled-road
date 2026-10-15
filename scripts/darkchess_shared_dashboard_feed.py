@@ -61,6 +61,23 @@ class Collector:
         for method in METHODS:
             directory = self.folder / "workers" / method
             worker = data["workers"][method]
+            raw=json.loads((directory/'worker.json').read_text())
+            plan=raw.get('pretraining')
+            if plan and plan.get('status')!='complete':
+                preparing=worker['status']=='preparing_pretraining_data'
+                progress_path=Path(plan['dataset_manifest']).parent/'progress.json' if preparing else Path(plan['progress'])
+                progress=json.loads(progress_path.read_text()) if progress_path.is_file() else {}
+                manifest_path=Path(plan['dataset_manifest'])
+                label_stats=progress if preparing else (json.loads(manifest_path.read_text()).get('statistics',{}) if manifest_path.is_file() else {})
+                modified=progress_path.stat().st_mtime if progress_path.is_file() else None
+                worker.update(variant='pretrained_reconstruction',algorithm='reconstruction',
+                    displayName='Pretrained reconstruction',metrics={},history=[],last=None,
+                    pretraining={'stage':'labeling' if preparing else 'training',
+                        'gamesProcessed':progress.get('games_processed',label_stats.get('games_saved',0)),
+                        'gamesTotal':label_stats.get('selected_games',0),
+                        'humanLabels':label_stats.get('human_labels',0),'teacherLabels':label_stats.get('teacher_labels',0),
+                        'updates':progress.get('updates',0),'bestValidationCE':progress.get('best_validation_ce'),
+                        'maximumHours':plan.get('maximum_gpu_seconds',21600)/3600})
             active_path = directory / "active.json"
             active = json.loads(active_path.read_text()) if active_path.exists() else {}
             metrics_path = Path(active.get("metrics", directory / "missing.jsonl")).resolve()
@@ -68,6 +85,12 @@ class Collector:
             worker["metricsUpdatedAt"] = timestamp(modified) if modified is not None else None
             worker["metricsAgeSeconds"] = max(0, now - modified) if modified is not None else None
             worker["stale"] = modified is None or now - modified > 180
+            if worker.get('pretraining'):
+                phase_path=Path(plan['dataset_manifest']).parent/'progress.json' if preparing else Path(plan['progress'])
+                phase_modified=phase_path.stat().st_mtime if phase_path.is_file() else None
+                worker['metricsUpdatedAt']=timestamp(phase_modified) if phase_modified else None
+                worker['metricsAgeSeconds']=max(0,now-phase_modified) if phase_modified else None
+                worker['stale']=phase_modified is None or now-phase_modified>600
             last = worker.get("last")
             report = self.report(last.get("probe")) if last else None
             if last:

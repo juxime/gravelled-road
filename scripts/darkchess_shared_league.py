@@ -57,9 +57,9 @@ def select_pool(archive, seed):
     older = archive[:-4]
     rng = random.Random(seed)
     chosen = []
-    represented = {b.get('method', 'baseline') for b in recent}
+    represented = {b.get('slot', b.get('method', 'baseline')) for b in recent}
     for method in METHODS:
-        candidates = [b for b in older if b.get('method', 'baseline') == method]
+        candidates = [b for b in older if b.get('slot', b.get('method', 'baseline')) == method]
         if method not in represented and candidates:
             chosen.append(rng.choice(candidates))
     rest = [b for b in older if b not in chosen]
@@ -176,7 +176,8 @@ def verify(state):
 
 def training_options(folder, worker, state, steps):
     method = worker['method']
-    run_id = f"{method}_{worker['runs']:06d}"
+    algorithm = worker.get('algorithm', method)
+    run_id = f"{worker.get('variant',method)}_{worker['runs']:06d}"
     worker_folder = folder/'workers'/method
     options = {
         'base.run_id': run_id, 'base.load_model_path': worker['latest_weights'],
@@ -198,9 +199,9 @@ def training_options(folder, worker, state, steps):
         'train.anneal_lr': 0, 'train.gamma': 1, 'train.gae_lambda': .95,
         'train.entropy_schedule': 'power_law', 'train.beta0': .02, 'train.beta_alpha': .5,
         'train.beta_epoch_offset': worker.get('entropy_schedule_epoch',0),
-        'auxiliary.board_reconstruction': int(method == 'reconstruction'),
+        'auxiliary.board_reconstruction': int(algorithm == 'reconstruction'),
         'auxiliary.head_load': 'auto', 'train.reconstruction_lambda': worker['reconstruction_lambda'],
-        'branching.enabled': int(method == 'branching'), 'branching.strategy': 'random',
+        'branching.enabled': int(algorithm == 'branching'), 'branching.strategy': 'random',
         'branching.initial_probability': .4, 'branching.middle_probability': .4,
         'branching.end_probability': .2, 'branching.verify_clones': 0,
         'selfplay.enabled': 1, 'selfplay.external_pool': folder/'training_pool.ini',
@@ -209,9 +210,9 @@ def training_options(folder, worker, state, steps):
         'selfplay.checkpoint_callback': Path(__file__).resolve(),
         'selfplay.checkpoint_callback_state': worker_folder, 'teacher.enabled': 0,
     }
-    if method == 'branching' and worker.get('distinct_first_moves', False):
+    if algorithm == 'branching' and worker.get('distinct_first_moves', False):
         options['branching.distinct_first_moves'] = 1
-    if method == 'branching':
+    if algorithm == 'branching':
         settings=worker.get('branching_options',{})
         for key in ('initial_probability','middle_probability','end_probability',
                     'capture_probability','max_captures_per_stage','max_captures_per_game',
@@ -240,7 +241,8 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
         # Reuse the established immutable copy + independent qualification checks.
         league.freeze(folder, current, weights, probe, confirmation)
         bot = current['archive'][-1]
-        bot.update(method=worker['method'], worker_steps=worker['total_steps'],
+        bot.update(method=worker.get('variant',worker['method']), slot=worker['method'],
+                   algorithm=worker.get('algorithm',worker['method']), worker_steps=worker['total_steps'],
                    learning_rate=worker.get('learning_rate',current.get('learning_rate',.0003)),
                    entropy_schedule_epoch=worker.get('entropy_schedule_epoch',0),
                    reconstruction_lambda=worker['reconstruction_lambda'],
@@ -259,7 +261,7 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
 
 def prune_checkpoints(folder, worker, weights):
     """Retain two recovery checkpoints even when no evaluation is due."""
-    snapshots = sorted((folder/'checkpoints/darkchess').glob(worker['method']+'_*/*.bin'),
+    snapshots = sorted((folder/'checkpoints/darkchess').glob(worker.get('variant',worker['method'])+'_*/*.bin'),
                        key=lambda p:p.stat().st_mtime_ns, reverse=True)
     for old in snapshots[2:]:
         if old.resolve() != weights.resolve():
@@ -354,6 +356,12 @@ def run(args):
     worker_folder = folder/'workers'/args.worker
     with league.locked(worker_folder, 'run.lock'):
         placement=bind_worker_cpu(load(folder),args.worker)
+        pending=json.loads((worker_folder/'worker.json').read_text()).get('pretraining')
+        if pending and pending.get('status')!='complete':
+            complete_pretraining(folder,args.worker,pending)
+        elif pending and (worker_folder/'STOP').exists():
+            if (worker_folder/'STOP').read_text().strip()=='pretraining:'+pending['id']:
+                (worker_folder/'STOP').unlink()
         while not (folder/'STOP').exists() and not (worker_folder/'STOP').exists():
             with league.locked(folder):
                 state = load(folder);verify(state);publish(folder, state)
@@ -407,6 +415,56 @@ def run(args):
             if args.once:
                 break
     return 0
+
+
+def complete_pretraining(folder, slot, plan):
+    """Resume the authorized offline phase, then replace only this saved slot."""
+    directory=folder/'workers'/slot
+    result_path=Path(plan['result'])
+    if not result_path.exists():
+        for path,sha in plan.get('pinned_files',{}).items():
+            if digest(path)!=sha:raise ValueError('Pinned pretraining input changed: '+path)
+        if plan.get('prepare_command') and not Path(plan['dataset_manifest']).exists():
+            worker=json.loads((directory/'worker.json').read_text())
+            worker['status']='preparing_pretraining_data';atomic_json(directory/'worker.json',worker)
+            with (directory/'pretraining-data.out').open('a') as stream:
+                subprocess.run(plan['prepare_command'],cwd=plan['cwd'],stdout=stream,stderr=subprocess.STDOUT,check=True)
+        worker=json.loads((directory/'worker.json').read_text())
+        worker['status']='pretraining';atomic_json(directory/'worker.json',worker)
+        with (directory/'pretraining.out').open('a') as stream:
+            subprocess.run(plan['command'],cwd=plan['cwd'],stdout=stream,stderr=subprocess.STDOUT,check=True)
+    result=json.loads(result_path.read_text())
+    source=Path(result['weights'])
+    if result.get('status')!='complete' or digest(source)!=result['sha256'] or not Path(str(source)+'.recon').is_file():
+        raise ValueError('Invalid completed reconstruction pretraining artifact')
+    with league.locked(directory,'checkpoint.lock'):
+        old=json.loads((directory/'worker.json').read_text())
+        if old.get('pretraining',{}).get('status')=='complete':return
+        backup=folder/'inputs'/'pretraining-transitions'/plan['id']
+        backup.mkdir(parents=True,exist_ok=True)
+        atomic_json(backup/'previous-worker.json',old)
+        snapshot_file(old['latest_weights'],backup/'paused-branching.bin')
+        destination=backup/'pretrained-reconstruction.bin'
+        if snapshot_file(source,destination)!=result['sha256']:
+            raise ValueError('Pretraining copy changed')
+        replacement=dict(method=slot,algorithm='reconstruction',variant='pretrained_reconstruction',
+            display_name='Pretrained reconstruction',shared_state=str(folder),seed=old['seed'],runs=0,checks=0,
+            total_steps=0,run_base_steps=0,latest_weights=str(destination),initial_weights=str(destination),
+            initial_sha256=result['sha256'],status='ready',pool_version=old['pool_version'],
+            reconstruction_lambda=.1,learning_rate=.0006,entropy_schedule_epoch=plan['entropy_epoch'],
+            pretraining={**plan,'status':'complete','completed_at':league.now(),'result_sha256':digest(result_path)},
+            replacement_backup=str(backup),trainer=old.get('trainer') or load(folder)['trainer'])
+        with league.locked(folder):
+            state=load(folder)
+            state.setdefault('learner_transitions',[]).append(dict(at=league.now(),slot=slot,
+                variant=replacement['variant'],initial_sha256=result['sha256'],pretraining_id=plan['id']))
+            atomic_json(directory/'worker.json',replacement)
+            atomic_json(folder/'registry.json',state)
+        pause=directory/'STOP'
+        if pause.exists() and pause.read_text().strip()=='pretraining:'+plan['id']:
+            pause.unlink()
+        print(json.dumps(dict(event='pretraining_joined_league',slot=slot,variant=replacement['variant'],
+                              pretraining_updates=result['updates'],reconstruction_lambda=.1)),flush=True)
 
 
 def status(folder):
