@@ -62,6 +62,12 @@ class Collector:
             directory = self.folder / "workers" / method
             worker = data["workers"][method]
             raw=json.loads((directory/'worker.json').read_text())
+            engine_check=state.get('engine_opponent',{}).get('last_evaluations',{}).get(method)
+            if engine_check:
+                worker['engineEvaluation']={k:engine_check[k] for k in ('at','level','move_probability','status')}
+                for phase in ('probe','confirmation'):
+                    row=engine_check.get(phase,{})
+                    worker['engineEvaluation'][phase+'WinRate']=row['wins']/row['games'] if row.get('games') else None
             plan=raw.get('pretraining')
             if plan:
                 worker['pretrainingSource']='fresh_stockfish' if plan.get('stockfish_weight')==1 else 'fresh_lc0' if plan.get('human_weight')==0 and plan.get('lc0_weight')==1 else 'mixed_expert_lc0'
@@ -144,7 +150,7 @@ class Collector:
                                    "confirmationGames": state["confirmation_games"],
                                    "reconstructionLambda": state["reconstruction_lambda"],
                                    "checkpointEvery": state["checkpoint_interval"] * state["total_agents"] * 64,
-                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','move_probability','depth','nodes')} if state.get('engine_opponent') else None})
+                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','move_probability','depth','nodes','adaptive','level','threshold','increment') if k in state['engine_opponent']} if state.get('engine_opponent') else None})
         return data
 
 

@@ -13,6 +13,7 @@ import sys
 import time
 
 import darkchess_checkpoint_league as league
+import darkchess_engine_curriculum as engine_curriculum
 from evaluate_darkchess_paragons import atomic_json, digest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -313,6 +314,7 @@ def checkpoint(args):
                 'checkpoints_since_evaluation':worker['checkpoints_since_evaluation'],
                 'evaluation_every_checkpoints':cadence,'pool_version':state['version']}),flush=True)
             return 0
+        engine_curriculum.check(folder,worker,snapshot,args.weights)
         league.EVALUATOR = Path(state['evaluator'])
         opponents = [next(b for b in state['archive'] if b['id'] == ident) for ident in state['pool']]
         seed = (state['seed']+state['checks']*10007) % 2000000000
