@@ -106,6 +106,7 @@ def prepare(args):
              'version': 0, 'checks': 0, 'total_steps': 0, 'created_at': league.now(),
              'total_agents': 2048, 'minibatch_size': 8192, 'num_buffers': 1,
              'threads_per_worker': 2, 'checkpoint_interval': 48, 'cudagraphs': 0,
+             'evaluation_every_checkpoints': args.evaluation_every_checkpoints,
              'deployment': 'three_workers_one_gpu',
              'selection': selection, 'source_registry': str(args.source_registry.resolve()),
              'original_baseline_steps': source['total_steps'],
@@ -213,6 +214,16 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
         return bot['id']
 
 
+def prune_checkpoints(folder, worker, weights):
+    """Retain two recovery checkpoints even when no evaluation is due."""
+    snapshots = sorted((folder/'checkpoints/darkchess').glob(worker['method']+'_*/*.bin'),
+                       key=lambda p:p.stat().st_mtime_ns, reverse=True)
+    for old in snapshots[2:]:
+        if old.resolve() != weights.resolve():
+            Path(str(old)+'.recon').unlink(missing_ok=True)
+            old.unlink()
+
+
 def checkpoint(args):
     worker_folder = args.state.resolve()
     worker_path = worker_folder/'worker.json'
@@ -224,6 +235,7 @@ def checkpoint(args):
         worker.update(latest_weights=str(args.weights.resolve()),
                       total_steps=worker['run_base_steps']+args.step, updated_at=league.now())
         worker['checks'] += 1
+        worker['checkpoints_since_evaluation'] = worker.get('checkpoints_since_evaluation',0)+1
         atomic_json(worker_path, worker)  # Recovery checkpoint survives a killed evaluation.
         if (folder/'STOP').exists() or (worker_folder/'STOP').exists():
             worker['status'] = 'stopped';atomic_json(worker_path, worker)
@@ -237,6 +249,20 @@ def checkpoint(args):
             atomic_json(folder/'registry.json', state)
             publish(folder, state)  # Also repairs a publication interrupted by a crash.
             snapshot = copy.deepcopy(state)
+        cadence = state.get('evaluation_every_checkpoints',1)
+        if isinstance(cadence,bool) or not isinstance(cadence,int) or cadence<1:
+            raise ValueError('evaluation_every_checkpoints must be a positive integer')
+        if worker['checkpoints_since_evaluation'] < cadence:
+            # Native training still reloads the published pool after this hook.
+            # Keep the last real evaluation and its history unchanged.
+            worker.update(status='training', pool_version=state['version'])
+            atomic_json(worker_path,worker)
+            prune_checkpoints(folder,worker,args.weights)
+            print(json.dumps({'event':'shared_checkpoint','method':worker['method'],
+                'steps':worker['total_steps'],'evaluation':'skipped',
+                'checkpoints_since_evaluation':worker['checkpoints_since_evaluation'],
+                'evaluation_every_checkpoints':cadence,'pool_version':state['version']}),flush=True)
+            return 0
         league.EVALUATOR = Path(state['evaluator'])
         opponents = [next(b for b in state['archive'] if b['id'] == ident) for ident in state['pool']]
         seed = (state['seed']+state['checks']*10007) % 2000000000
@@ -252,7 +278,9 @@ def checkpoint(args):
         with league.locked(folder):
             latest = load(folder)
             publish(folder, latest)
-        worker.update(status='training', pool_version=latest['version'], last_evaluation={
+        worker.update(status='training', pool_version=latest['version'],
+                      checkpoints_since_evaluation=0,last_evaluation_checkpoint=worker['checks'],
+                      last_evaluation={
             'at': league.now(), 'pool_version': snapshot['version'], 'pool': snapshot['pool'],
             'probe': str(folder/'evaluations'/(tag+'-probe')/'report.json'),
             'win_rates': {r['name']: r['wins']/probe['games_per_opponent'] for r in probe['opponents']},
@@ -267,13 +295,7 @@ def checkpoint(args):
             metrics['eval/vs_'+row['name']] = row['wins']/probe['games_per_opponent']
         with Path(worker['evaluation_metrics']).open('a') as stream:
             stream.write(json.dumps({'wall_time': time.time(), 'metrics': metrics})+'\n')
-        # Keep two ordinary checkpoints per worker, never prune immutable archive.
-        snapshots = sorted((folder/'checkpoints/darkchess').glob(worker['method']+'_*/*.bin'),
-                           key=lambda p:p.stat().st_mtime_ns, reverse=True)
-        for old in snapshots[2:]:
-            if old.resolve() != args.weights.resolve():
-                Path(str(old)+'.recon').unlink(missing_ok=True)
-                old.unlink()
+        prune_checkpoints(folder,worker,args.weights)
         print(json.dumps({'event': 'shared_evaluation', 'method': worker['method'],
                           'steps': worker['total_steps'], **worker['last_evaluation']}), flush=True)
     return 0
@@ -336,12 +358,14 @@ def status(folder):
     state = load(folder)
     by_id = {b['id']:b for b in state['archive']}
     result = {'version':state['version'], 'archive_count':len(state['archive']),
+              'evaluation_every_checkpoints':state.get('evaluation_every_checkpoints',1),
               'pool':[{'id':ident, 'method':by_id[ident].get('method','baseline')} for ident in state['pool']],
               'workers':{}}
     for method in METHODS:
         worker = json.loads((folder/'workers'/method/'worker.json').read_text())
         result['workers'][method] = {k:worker.get(k) for k in
-            ('status','job','host','total_steps','runs','pool_version','reconstruction_lambda','last_evaluation')}
+            ('status','job','host','total_steps','runs','pool_version','reconstruction_lambda',
+             'checkpoints_since_evaluation','last_evaluation_checkpoint','last_evaluation')}
     print(json.dumps(result,indent=2))
 
 
@@ -386,12 +410,15 @@ def main():
     parser.add_argument('--source-registry', type=Path)
     parser.add_argument('--selection', type=Path)
     parser.add_argument('--reconstruction-lambda', type=float, default=1)
+    parser.add_argument('--evaluation-every-checkpoints',type=int,default=4,
+                        help='Promotion evaluation cadence when preparing a new shared league')
     parser.add_argument('--weights', type=Path)
     parser.add_argument('--step', type=int, default=0)
     parser.add_argument('--steps', type=int, default=1000000000000)
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
-    if args.steps < 524288 or args.step < 0 or not 0 < args.reconstruction_lambda < float('inf'):
+    if (args.steps < 524288 or args.step < 0 or args.evaluation_every_checkpoints<1
+            or not 0 < args.reconstruction_lambda < float('inf')):
         parser.error('Invalid steps or auxiliary coefficient')
     if args.command == 'prepare':
         if not args.source_registry or not args.selection:

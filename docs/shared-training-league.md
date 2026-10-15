@@ -52,9 +52,20 @@ fresh. Only weights are available in the existing checkpoint format, so all
 three begin fresh optimizers. On preemption, each worker resumes its own latest
 saved policy, including its own reconstruction head when applicable.
 
-Every 6,291,456 agent steps, a worker saves its policy and evaluates against the
-current shared pool from ordinary initial positions. Branching is never used
-during qualification. A promotion requires **at least 90% wins against every
+Every 6,291,456 agent steps, a worker saves its policy. Promotion evaluation runs
+only every fourth checkpoint: every 25,165,824 additional agent steps per learner.
+The cadence is `evaluation_every_checkpoints=4` in the shared registry (and
+`--evaluation-every-checkpoints 4` when preparing a new league). The counter is
+saved per worker and survives process restarts. Skipped evaluations still publish
+the current pool and prune ordinary recovery checkpoints to the latest two; they
+preserve the last real evaluation and add no synthetic chart points. This cadence
+change takes effect through the checkpoint hook without restarting learners or
+their optimizers. A missing registry setting retains the legacy every-checkpoint
+behavior for older experiments.
+
+Qualification plays ordinary initial-position games against the current shared
+pool. Branching is never used during qualification. A promotion requires **at
+least 90% wins against every
 pool opponent**, first over 256 games/opponent, then over 1,024 new games per
 opponent with an independent seed. Colors are balanced and draws are not wins.
 
@@ -69,7 +80,7 @@ lambda, source checkpoint and qualification-pool version.
 Independent learners may evaluate concurrently. A short file lock serializes
 the promotion commit. If another learner changes the shared pool during an
 evaluation, that obsolete qualification cannot promote a bot; the worker tries
-again against the newer pool at its next checkpoint. Atomic pool publication
+again against the newer pool at its next scheduled evaluation. Atomic pool publication
 prevents partial manifests. All three workers read the same manifest at safe
 checkpoint boundaries, so a promotion becomes available to every worker within
 one checkpoint interval. Native frozen-policy reload resets affected episode

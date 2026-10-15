@@ -2,6 +2,7 @@ import concurrent.futures
 import configparser
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -54,6 +55,88 @@ class SharedLeagueTests(unittest.TestCase):
     def worker(self,method):
         return dict(method=method,total_steps=100,reconstruction_lambda=int(method=='reconstruction'),
                     latest_weights='/checkpoint.bin',seed=73,runs=1)
+
+    def checkpoint_fixture(self,folder):
+        state=self.fixture(folder)
+        state.update(checks=0,probe_games=256,confirmation_games=1024,
+                     evaluator=str(folder/'evaluator'),evaluation_every_checkpoints=4)
+        atomic_json(folder/'registry.json',state)
+        for method in shared.METHODS:
+            directory=folder/'workers'/method;directory.mkdir(parents=True)
+            worker=self.worker(method)
+            worker.update(shared_state=str(folder),checks=0,total_steps=0,run_base_steps=0,
+                          run_id=method+'_000001',status='training',
+                          evaluation_metrics=str(folder/(method+'.eval.jsonl')),
+                          last_evaluation={'previous_result':True})
+            atomic_json(directory/'worker.json',worker)
+        return state,folder/'workers/baseline'
+
+    def failed_probe(self,folder,state,weights,*args):
+        # Recovery metadata must be durable before expensive qualification starts.
+        worker=json.loads((folder/'workers/baseline/worker.json').read_text())
+        self.assertEqual(worker['latest_weights'],str(weights.resolve()))
+        return dict(games_per_opponent=256,sha256=digest(weights),pool_id='fixture',seed=73,
+                    opponents=[dict(name=ident,wins=128,draws=0,losses=128,invalids=0,
+                                    white=[64,0,64],black=[64,0,64]) for ident in state['pool']])
+
+    def test_every_fourth_checkpoint_evaluates_across_resume_and_prunes_every_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state,directory=self.checkpoint_fixture(folder)
+            state['version']=7;atomic_json(folder/'registry.json',state)
+            with patch.object(shared.league,'evaluate',side_effect=self.failed_probe) as evaluate:
+                for index in range(1,5):
+                    worker=json.loads((directory/'worker.json').read_text())
+                    if index==3:
+                        # A process restart must preserve the cadence counter.
+                        worker.update(run_id='baseline_000002',run_base_steps=worker['total_steps'])
+                        atomic_json(directory/'worker.json',worker)
+                    local_step=index*10-worker['run_base_steps']
+                    weights=folder/'checkpoints/darkchess'/worker['run_id']/f'{local_step:016d}.bin'
+                    weights.parent.mkdir(parents=True,exist_ok=True);weights.write_bytes(str(index).encode())
+                    head=Path(str(weights)+'.recon');head.write_bytes(b'prediction head')
+                    os.utime(weights,(index,index))
+                    self.assertEqual(shared.checkpoint(SimpleNamespace(state=directory,weights=weights,step=local_step)),0)
+                    saved=json.loads((directory/'worker.json').read_text())
+                    self.assertEqual(saved['total_steps'],index*10)
+                    self.assertEqual(saved['checks'],index)
+                    self.assertEqual(saved['checkpoints_since_evaluation'],index%4)
+                    self.assertEqual(saved['pool_version'],7)
+                    self.assertEqual(evaluate.call_count,int(index==4))
+                    self.assertTrue(weights.exists() and head.exists())
+                    self.assertEqual(len(list((folder/'checkpoints/darkchess').glob('baseline_*/*.bin'))),min(index,2))
+                    config=configparser.ConfigParser(interpolation=None);config.read(folder/'training_pool.ini')
+                    self.assertEqual(config['shared']['version'],'7')
+                    if index<4:
+                        self.assertEqual(saved['last_evaluation'],{'previous_result':True})
+                        self.assertFalse((folder/'baseline.eval.jsonl').exists())
+            self.assertEqual(saved['last_evaluation_checkpoint'],4)
+            self.assertEqual(len((folder/'baseline.eval.jsonl').read_text().splitlines()),1)
+            self.assertEqual(shared.load(folder)['checks'],4)
+            self.assertEqual(len(shared.load(folder)['archive']),12)
+
+    def test_stop_still_saves_and_stops_at_the_next_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state,directory=self.checkpoint_fixture(folder)
+            weights=folder/'checkpoints/darkchess/baseline_000001/0000000000000010.bin'
+            weights.parent.mkdir(parents=True);weights.write_bytes(b'safe')
+            (directory/'STOP').touch()
+            with patch.object(shared.league,'evaluate') as evaluate:
+                self.assertEqual(shared.checkpoint(SimpleNamespace(state=directory,weights=weights,step=10)),3)
+            evaluate.assert_not_called()
+            saved=json.loads((directory/'worker.json').read_text())
+            self.assertEqual(saved['status'],'stopped')
+            self.assertEqual(saved['latest_weights'],str(weights.resolve()))
+            self.assertEqual(saved['total_steps'],10)
+
+    def test_existing_state_without_cadence_setting_keeps_legacy_evaluation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state,directory=self.checkpoint_fixture(folder)
+            del state['evaluation_every_checkpoints'];atomic_json(folder/'registry.json',state)
+            weights=folder/'checkpoints/darkchess/baseline_000001/0000000000000010.bin'
+            weights.parent.mkdir(parents=True);weights.write_bytes(b'legacy')
+            with patch.object(shared.league,'evaluate',side_effect=self.failed_probe) as evaluate:
+                self.assertEqual(shared.checkpoint(SimpleNamespace(state=directory,weights=weights,step=10)),0)
+            self.assertEqual(evaluate.call_count,1)
 
     def test_all_methods_share_only_neural_pool_and_differ_in_the_intended_features(self):
         with tempfile.TemporaryDirectory() as tmp:
