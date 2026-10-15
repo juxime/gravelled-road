@@ -14,6 +14,16 @@ import pretrain_darkchess_fresh_lc0 as fresh
 
 
 class FreshLc0Tests(unittest.TestCase):
+    def test_gpu_teacher_uses_one_position_buffers_and_same_policy_mode(self):
+        args=SimpleNamespace(engine=Path('/cpu/lc0'),network=Path('/net.pb.gz'))
+        command=fresh.teacher_command(args)
+        self.assertEqual(command[0],'/cpu/lc0');self.assertIn('--backend=eigen',command)
+        args.accelerated_engine=Path('/gpu/lc0');args.teacher_backend='cuda'
+        command=fresh.teacher_command(args)
+        self.assertEqual(command[:2],['/gpu/lc0','policyhead'])
+        self.assertIn('--backend=cuda',command)
+        self.assertIn('--backend-opts=max_batch=1,min_batch=1',command)
+
     def test_durable_context_exclusion_and_validation_regeneration(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);cache=folder/'old.jsonl'
@@ -122,6 +132,10 @@ class FreshLc0Tests(unittest.TestCase):
             self.assertEqual(result['sha256'],fresh.digest(source))
             self.assertEqual(result['head_sha256'],fresh.digest(Path(str(source)+'.recon')))
             self.assertFalse(result['target_reached'])
+            progress=json.loads((args.folder/'progress.json').read_text())
+            for elapsed in progress['phase_seconds'].values():
+                self.assertGreaterEqual(elapsed,0)
+                self.assertLessEqual(elapsed,progress['elapsed_seconds'])
 
 
 if __name__=='__main__':unittest.main()

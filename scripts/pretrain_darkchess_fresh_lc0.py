@@ -72,6 +72,18 @@ def expert_bad(reference, score, accuracy_drop=.02, ce_increase=.10):
             or score['human_ce'] > reference['human_ce']*(1+ce_increase))
 
 
+def teacher_command(args):
+    executable=getattr(args,'accelerated_engine',None) or args.engine
+    backend=getattr(args,'teacher_backend','eigen')
+    command=[str(executable.resolve()),'policyhead','--weights='+str(args.network.resolve()),
+        '--backend='+backend,'--nncache=0']
+    if backend.startswith('cuda'):
+        # UCI requests one position. Avoid allocating the default 1,024-position
+        # buffers or padding each request to four redundant network evaluations.
+        command.append('--backend-opts=max_batch=1,min_batch=1')
+    return command
+
+
 def generate_game(native, engine, ledger, seed, index, split, max_plies=192):
     """Generate a complete prefix from reset; never train arbitrary FEN starts.
 
@@ -134,7 +146,10 @@ def generate_game(native, engine, ledger, seed, index, split, max_plies=192):
 
 
 def score(model, sequences, batch_size, device):
-    result=evaluate(model,sequences,batch_size,device)
+    # Each game's memory remains independent. Grouping similar lengths reduces
+    # padded RNN steps without subsampling any labels from the expert check.
+    ordered=sorted(sequences,key=lambda s:len(s['observations']))
+    result=evaluate(model,ordered,batch_size,device)
     for source in ('human','teacher'):
         result[source+'_n']=sum(int((s[source]!=IGNORE).sum()) for s in sequences)
     # This phase trains Lc0 only. Human CE is an independent stopping criterion.
@@ -157,6 +172,7 @@ def teacher_update(model, optimizer, batch, state, coefficient):
 
 def train(args):
     torch.set_num_threads(1);torch.manual_seed(args.seed)
+    torch.set_float32_matmul_precision(getattr(args,'matmul_precision','highest'))
     device=torch.device(args.device)
     if device.type=='cuda':torch.cuda.set_per_process_memory_fraction(.20)
     folder=args.folder.resolve();folder.mkdir(parents=True,exist_ok=True)
@@ -181,8 +197,15 @@ def train(args):
     ledger=Ledger(folder/'contexts.jsonl',args.previous_cache)
     native=Native()
     environment=dict(os.environ,OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1')
-    engine=chess.engine.SimpleEngine.popen_uci([str(args.engine.resolve()),'policyhead',
-        '--weights='+str(args.network.resolve()),'--backend=eigen','--nncache=0'],env=environment,timeout=30)
+    command=teacher_command(args)
+    engine=chess.engine.SimpleEngine.popen_uci(command,env=environment,timeout=30)
+    # The semantic protocol and guard baseline stay fixed across an execution
+    # upgrade. Record the actual backend/binary separately for reproducibility.
+    execution=dict(at=time.time(),engine=command[0],engine_sha256=digest(Path(command[0])),
+        teacher_backend=getattr(args,'teacher_backend','eigen'),
+        matmul_precision=getattr(args,'matmul_precision','highest'),
+        evaluation_batch_size=getattr(args,'evaluation_batch_size',None) or args.batch_games*2)
+    with (folder/'execution.jsonl').open('a') as stream:stream.write(json.dumps(execution)+'\n')
     manifest=json.loads((args.experts/'manifest.json').read_text())
     # Only previously held-out expert games, and only the strong players' seats.
     expert_rows=[r for r in manifest['sequences'] if r['split']=='validation' and r['human_labels']>0]
@@ -198,6 +221,11 @@ def train(args):
     if resume.exists():
         saved=torch.load(resume,map_location=device,weights_only=False)
         model.load_state_dict(saved['model']);optimizer.load_state_dict(saved['optimizer']);state=saved['state']
+    state.setdefault('phase_seconds',{key:0. for key in ('generation','fresh_evaluation','training','validation','checkpoint')})
+    if sum(state['phase_seconds'].values())>state['elapsed']+1:
+        # Ignore diagnostics produced by an older timing implementation. Model,
+        # optimizer, supervised-context counts and the actual time budget survive.
+        state['phase_seconds']={key:0. for key in state['phase_seconds']}
     began=time.monotonic()
     elapsed=lambda:state['elapsed']+time.monotonic()-began
     def progress(status='training', validation=None, expert=None):
@@ -207,6 +235,8 @@ def train(args):
             best_update=state['best_update'],elapsed_seconds=elapsed(),
             reconstruction_lambda=args.reconstruction_lambda,train_teacher_ce=state['last_ce'],
             train_reconstruction_ce=state['last_aux'],expert_bad_checks=state['bad_checks'],
+            teacher_backend=execution['teacher_backend'],matmul_precision=execution['matmul_precision'],
+            phase_seconds=state['phase_seconds'],
             statistics=dict(games_saved=state['games'],human_labels=0,teacher_labels=state['fresh_labels']))
         if validation is not None:payload['validation']=validation
         if expert is not None:payload['expert_validation']=expert
@@ -217,9 +247,11 @@ def train(args):
         atomic_json(folder/'progress.json',payload)
         return payload
     def save():
+        start=time.monotonic()
         saved_state={**state,'elapsed':elapsed()}
         torch.save(dict(model=model.state_dict(),optimizer=optimizer.state_dict(),state=saved_state),folder/'resume.tmp')
         (folder/'resume.tmp').replace(resume)
+        state['phase_seconds']['checkpoint']+=time.monotonic()-start
     try:
         validation_path=folder/'validation.pt'
         if validation_path.exists():
@@ -235,11 +267,13 @@ def train(args):
                 raise ValueError('No unique held-out Lc0 contexts')
             torch.save(validation,folder/'validation.tmp');(folder/'validation.tmp').replace(validation_path)
         if 'reference' not in state:
-            state['reference']=score(model,experts,args.batch_games*2,device)
+            state['reference']=score(model,experts,execution['evaluation_batch_size'],device)
             atomic_json(folder/'expert-reference.json',state['reference'])
         def check():
-            expert=score(model,experts,args.batch_games*2,device)
-            validation_score=score(model,validation,args.batch_games*2,device)
+            start=time.monotonic()
+            expert=score(model,experts,execution['evaluation_batch_size'],device)
+            validation_score=score(model,validation,execution['evaluation_batch_size'],device)
+            state['phase_seconds']['validation']+=time.monotonic()-start
             bad=expert_bad(state['reference'],expert,args.expert_accuracy_drop,args.expert_ce_increase)
             state['bad_checks']=state['bad_checks']+1 if bad else 0
             if not bad and validation_score['teacher_ce']<state['best']-.001:
@@ -263,16 +297,21 @@ def train(args):
             for _ in range(args.batch_games):
                 if elapsed()>=args.seconds:break
                 game_index=state['next_game'];state['next_game']+=1
+                start=time.monotonic()
                 rows,stats=generate_game(native,engine,ledger,args.seed,game_index,'train',args.max_plies)
+                state['phase_seconds']['generation']+=time.monotonic()-start
                 sequences.extend(rows);state['games']+=1;state['teacher_queries']+=stats['queries']
                 state['fresh_labels']+=stats['fresh']
                 progress('generating_fresh_data')
             if not sequences:break
             # Prequential: score new contexts BEFORE they have ever been trained.
+            start=time.monotonic()
             fresh=score(model,sequences,args.batch_games*2,device)
+            state['phase_seconds']['fresh_evaluation']+=time.monotonic()-start
             state['rolling'].append(dict(n=fresh['teacher_n'],correct=fresh['teacher_accuracy']*fresh['teacher_n']))
             while len(state['rolling'])>1 and sum(r['n'] for r in state['rolling'][1:])>=args.validate_labels:
                 state['rolling'].pop(0)
+            training_began=time.monotonic()
             data=padded_batch(sequences,device);hidden=None
             for start in range(0,len(data['observations']),32):
                 if elapsed()>=args.seconds:break
@@ -283,6 +322,7 @@ def train(args):
                 hidden,n,ce,aux=teacher_update(model,optimizer,batch,hidden,args.reconstruction_lambda)
                 if n:
                     state['updates']+=1;state['last_ce']=ce;state['last_aux']=aux
+            state['phase_seconds']['training']+=time.monotonic()-training_began
             # No replay buffer or epochs: discard this batch after its single pass.
             del data,sequences
             save();progress()
@@ -319,11 +359,17 @@ def main():
     p.add_argument('--expert-accuracy-drop',type=float,default=.02);p.add_argument('--expert-ce-increase',type=float,default=.10)
     p.add_argument('--expert-patience',type=int,default=2);p.add_argument('--target-accuracy',type=float,default=.8)
     p.add_argument('--seed',type=int,default=7415)
+    p.add_argument('--accelerated-engine',type=Path)
+    p.add_argument('--teacher-backend',choices=('eigen','cuda','cuda-fp16'),default='eigen')
+    p.add_argument('--matmul-precision',choices=('highest','high'),default='highest')
+    p.add_argument('--evaluation-batch-size',type=int)
     args=p.parse_args()
     if min(args.seconds,args.batch_games,args.max_plies,args.validation_games,args.validate_labels,args.expert_patience)<1:
         p.error('Budgets, batching and stopping cadence must be positive')
     if not 0<=args.target_accuracy<=1 or args.reconstruction_lambda<0:
         p.error('Invalid accuracy target or reconstruction coefficient')
+    if args.evaluation_batch_size is not None and args.evaluation_batch_size<1:
+        p.error('Evaluation batch size must be positive')
     train(args)
 
 

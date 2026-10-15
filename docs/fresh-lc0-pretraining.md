@@ -5,7 +5,7 @@ head. The baseline and original reconstruction learner are unaffected.
 
 Each training game starts at the initial position. Lc0's `policyhead` mode labels
 each position with its highest-probability move using one full-information
-network evaluation on CPU, without tree search. Executed moves follow that
+network evaluation, without tree search. Executed moves follow that
 recommendation except for 35% uniform exploration during the first 16 plies and
 15% thereafter. Games stop at the native terminal, a standard terminal, or 192
 plies. The teacher is a cheap move teacher, not a deep-search oracle.
@@ -52,3 +52,28 @@ Adam begins at 0.0006 and decays toward 0.0001 over that time. Existing GPU and
 the third slot's two CPU cores are reused. Resume files, source hashes, the
 ledger, guard baseline, validation games, optimizer and progress are durable.
 No raw training trajectory archive grows on disk.
+
+## Acceleration on the existing allocation
+
+The initial teacher used Eigen on CPU. The continuation can use a separately
+built CUDA Lc0 binary through `--accelerated-engine` and `--teacher-backend cuda`.
+The original CPU binary stays in the semantic protocol as the reference teacher;
+`execution.jsonl` records the actual executable hash and execution settings.
+GPU buffers are restricted to one position, matching the UCI request size.
+Teacher and learner retain float32 arithmetic. The sampled backend check agreed
+on all 128 moves; float16 changed three moves and was not selected.
+
+Expert evaluation sorts independent sequences by length to reduce padding and
+uses batches of 64. Every expert label and the complete recurrent history remain
+in the check; the check cadence and regression thresholds are unchanged.
+
+Under the two live PPO learners, the teacher benchmark improved from 2.20 to
+0.98 seconds for 128 positions. Full expert evaluation improved from 8.86 to
+1.84 seconds, with identical top-1 accuracy and CE differing by less than 1e-8.
+These are component timings; overall throughput is measured from subsequent
+complete live checks. Progress also reports generation, fresh evaluation,
+training, validation and checkpoint time separately.
+
+The execution upgrade resumes the existing optimizer, data exclusion ledger,
+expert baseline, held-out games and elapsed six-hour budget. It does not restart
+the experiment or allocate another GPU. A pre-upgrade resume backup is retained.
