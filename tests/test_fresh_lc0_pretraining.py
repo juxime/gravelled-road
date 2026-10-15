@@ -1,0 +1,84 @@
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+import torch
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'scripts'))
+import pretrain_darkchess_fresh_lc0 as fresh
+
+
+class FreshLc0Tests(unittest.TestCase):
+    def test_durable_context_exclusion_and_validation_regeneration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);cache=folder/'old.jsonl'
+            cache.write_text(json.dumps(dict(history='e2e4',fen='old'))+'\n')
+            ledger=fresh.Ledger(folder/'contexts.jsonl',cache)
+            self.assertFalse(ledger.reserve(fresh.context_key('e2e4','old'),'train'))
+            self.assertTrue(ledger.reserve('new','train'))
+            self.assertFalse(ledger.reserve('new','train'))
+            self.assertTrue(ledger.reserve('heldout','validation:0'))
+            self.assertTrue(ledger.reserve('heldout','validation:0'))
+            self.assertFalse(ledger.reserve('heldout','validation:1'))
+            self.assertFalse(ledger.reserve('heldout','train'))
+            ledger.commit();ledger.close()
+            with (folder/'contexts.jsonl').open('ab') as stream:stream.write(b'partial')
+            ledger=fresh.Ledger(folder/'contexts.jsonl',cache)
+            self.assertFalse(ledger.reserve('new','train'))
+            ledger.close()
+        self.assertNotEqual(fresh.context_key('a','same fen'),fresh.context_key('b','same fen'))
+
+    def test_duplicate_games_keep_burn_in_but_no_policy_or_board_targets(self):
+        class Engine:
+            def play(self,board,*args,**kwargs):
+                # Stable legal rollout for this test, independent of Lc0 install.
+                return SimpleNamespace(move=sorted(board.legal_moves,key=lambda m:m.uci())[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);cache=folder/'old.jsonl';cache.write_text('')
+            ledger=fresh.Ledger(folder/'seen.jsonl',cache)
+            native=fresh.Native()
+            a,stats=fresh.generate_game(native,Engine(),ledger,11,0,'train',12)
+            b,duplicate=fresh.generate_game(native,Engine(),ledger,11,0,'train',12)
+            self.assertGreater(stats['fresh'],0);self.assertEqual(duplicate['fresh'],0)
+            for original,repeated in zip(a,b):
+                torch.testing.assert_close(original['observations'],repeated['observations'])
+                self.assertEqual(repeated['observations'].shape[-1],899)
+                self.assertTrue((repeated['teacher']==fresh.IGNORE).all())
+                self.assertTrue((repeated['human']==fresh.IGNORE).all())
+                self.assertTrue((repeated['board_targets']==fresh.IGNORE).all())
+            ledger.close()
+
+    def test_teacher_only_update_trains_recurrent_board_head_and_rejects_experts(self):
+        torch.set_num_threads(1);torch.manual_seed(13)
+        model=fresh.Student(hidden=8,layers=2,reconstruction=True)
+        data=dict(observations=torch.randn(4,2,899),teacher=torch.tensor([[2,3]]*4),
+            human=torch.full((4,2),fresh.IGNORE),legal=torch.ones(4,2,fresh.ACTIONS,dtype=torch.bool),
+            board_targets=torch.full((4,2,64),2))
+        optimizer=torch.optim.Adam(model.parameters(),lr=.0006)
+        before=model.projections[0].weight.detach().clone()
+        state,n,ce,aux=fresh.teacher_update(model,optimizer,data,None,.1)
+        self.assertEqual(n,8);self.assertGreater(aux,0)
+        self.assertFalse(torch.equal(before,model.projections[0].weight))
+        self.assertGreater(float(model.reconstruction.weight.grad.abs().sum()),0)
+        self.assertEqual(state.shape,(2,2,8))
+        with torch.no_grad():
+            _,full,_=model(torch.cat([data['observations'],data['observations']]))
+            _,first,_=model(data['observations'])
+            _,carried,_=model(data['observations'],first)
+        torch.testing.assert_close(full,carried)
+        data['human'][0,0]=2
+        with self.assertRaisesRegex(ValueError,'evaluation-only'):
+            fresh.teacher_update(model,optimizer,data,state,.1)
+
+    def test_expert_guard_tracks_accuracy_and_confidence_separately(self):
+        reference=dict(human_accuracy=.32,human_ce=2.5)
+        self.assertFalse(fresh.expert_bad(reference,dict(human_accuracy=.315,human_ce=2.55)))
+        self.assertTrue(fresh.expert_bad(reference,dict(human_accuracy=.299,human_ce=2.5)))
+        self.assertTrue(fresh.expert_bad(reference,dict(human_accuracy=.33,human_ce=2.76)))
+
+
+if __name__=='__main__':unittest.main()
