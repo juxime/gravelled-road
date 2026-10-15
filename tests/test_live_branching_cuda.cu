@@ -56,7 +56,7 @@ static void test_interior_seed_and_gradient_cut(int T,bool tiled) {
     cudaFree(alloc.mem);
 }
 
-static PuffeRL* create_test_trainer() {
+static PuffeRL* create_test_trainer(bool distinct=false) {
     Ini ini={};puf_ini_load_env(&ini,"darkchess",0,nullptr);
     const char* options[][2]={
         {"base.async","0"},{"base.cudagraphs","1"},{"base.reset_every_horizon","0"},
@@ -75,6 +75,7 @@ static PuffeRL* create_test_trainer() {
         {"branching.min_remaining_plies","1"},{"branching.verify_clones","1"},
         {"selfplay.enabled","0"},{"selfplay.eval_bot_games","0"}};
     for(auto& option:options) puf_ini_put(&ini,option[0],option[1]);
+    puf_ini_put(&ini,"branching.distinct_first_moves",distinct?"1":"0");
     TrainContext context={.rank=0,.world_size=1,.gpu_id=0,.artifact_owner=1};
     return create_pufferl(&ini,&context);
 }
@@ -87,7 +88,8 @@ static void verify_recorded_probability(PuffeRL* p) {
     long chosen=-1;
     for(long i=0;i<T*B;i++) {
         int row=i%B;
-        if(ids[i]>=0&&row%p->vec->agents_per_buf<p->vec->policy_layout[1]&&!masks[i*DC_ACTIONS+DC_NOOP]) {chosen=i;break;}
+        if(ids[i]>=0&&row%p->vec->agents_per_buf<p->vec->policy_layout[1]
+                &&(p->branching->distinct_first_moves||!masks[i*DC_ACTIONS+DC_NOOP])) {chosen=i;break;}
     }
     assert(chosen>=0&&"No active learner branch collected");
     Allocator alloc={};
@@ -112,20 +114,42 @@ static void verify_recorded_probability(PuffeRL* p) {
     double logp=logits[(int)action]-maximum-log(sum);
     assert(fabs(logp-old_probability)<0.0001&&"Branch log-probability used wrong or double-processed memory");
     assert(fabs(logits[DC_ACTIONS]-value)<0.00001);
+    if(p->branching->distinct_first_moves) {
+        assert((int)action==DC_NOOP&&masks[chosen*DC_ACTIONS+DC_NOOP]);
+        float ply;copy(&ply,obs.data+DC_PLY_FEATURE,4,cudaMemcpyDeviceToHost);
+        auto& point=p->branching->points[ids[chosen]/2];
+        assert(fabs(ply*DC_PLY_SCALE-(point.game.board.ply+1))<0.001
+            &&"The setup move leaked into the PPO rollout");
+    }
     cudaFree(alloc.mem);
 }
 
-int main() {
-    assert(!USE_BF16);assert(cudaSetDevice(0)==cudaSuccess);cublas_init_handle();
-    test_interior_seed_and_gradient_cut(4,false);
-    test_interior_seed_and_gradient_cut(128,true);
-    auto* p=create_test_trainer();auto* b=p->branching;
+static void test_live_mode(bool distinct) {
+    auto* p=create_test_trainer(distinct);auto* b=p->branching;
     uint64_t frozen=policy_parameter_hash(&p->policies[1]);
     rollouts(p);
     assert(b->stats.verified_captures>0&&b->stats.verified_restores>0);
     assert(b->stats.consumed>0&&b->stats.generated[1]>0&&b->stats.generated[2]>0);
     assert(b->stats.divergent_first_actions>0&&"Independent branch RNG failed to diverge");
-    for(auto& point:b->points) assert(point.uses<=b->max_continuations);
+    assert(p->global_step==p->hypers.horizon*p->hypers.total_agents);
+    for(auto& point:b->points) {
+        assert(point.uses<=b->max_continuations);
+        if(distinct&&point.ready) {
+            assert(point.game.board.turn==point.colors[0]);
+            assert(point.uses<=point.first_count);
+            for(int k=0;k<point.first_count;k++) {
+                assert(point.first_actions[k]!=point.parent_action);
+                if(k) assert(point.first_probabilities[k]<=point.first_probabilities[k-1]);
+                for(int j=0;j<k;j++) assert(point.first_actions[k]!=point.first_actions[j]);
+            }
+        }
+    }
+    if(distinct) {
+        assert(b->stats.setup_moves==b->stats.consumed+b->stats.setup_terminal);
+        assert(b->stats.compared_first_actions==b->stats.divergent_first_actions);
+        assert(b->stats.generated_colors[0][1]==0&&b->stats.generated_colors[1][0]==0);
+        assert(b->stats.consumed_colors[0][0]==0&&b->stats.consumed_colors[1][1]==0);
+    }
     for(auto& env:b->environments) assert(env.depth<=1);
     verify_recorded_probability(p);
     auto* old_state=&b->points[0];uint64_t previous_phase=b->phase;
@@ -152,5 +176,52 @@ int main() {
     rollouts(p);
     for(auto& point:b->points) if(point.ready) assert(point.phase==b->phase);
     close_pufferl(p);
+}
+
+static void test_ranked_alternatives() {
+    std::vector<float> logits(DC_ACTIONS+1,-100),actions(1,10),probabilities(16);
+    std::vector<unsigned char> mask(DC_ACTIONS,0);
+    for(int a:{4,10,20,40,80}) mask[a]=1;
+    logits[4]=3;logits[10]=10;logits[20]=7;logits[40]=9;logits[80]=8;
+    logits[999]=100; // A high-logit masked action must never be selected.
+    float *d_logits,*d_actions,*d_entropy,*d_probabilities;int *d_rows,*d_first;
+    unsigned char* d_mask;
+    cudaMalloc((void**)&d_logits,logits.size()*4);cudaMalloc((void**)&d_actions,4);
+    cudaMalloc((void**)&d_entropy,4);cudaMalloc((void**)&d_probabilities,16*4);
+    cudaMalloc((void**)&d_rows,4);cudaMalloc((void**)&d_first,16*4);cudaMalloc((void**)&d_mask,DC_ACTIONS);
+    int row=0;
+    copy(d_logits,logits.data(),logits.size()*4,cudaMemcpyHostToDevice);
+    copy(d_actions,actions.data(),4,cudaMemcpyHostToDevice);copy(d_rows,&row,4,cudaMemcpyHostToDevice);
+    copy(d_mask,mask.data(),DC_ACTIONS,cudaMemcpyHostToDevice);
+    dc_branch_entropy<<<1,256>>>(d_logits,d_mask,d_rows,d_entropy,DC_ACTIONS,d_actions,d_first,d_probabilities,3);
+    int first[16];copy(first,d_first,sizeof(first),cudaMemcpyDeviceToHost);
+    copy(probabilities.data(),d_probabilities,16*4,cudaMemcpyDeviceToHost);
+    assert(first[0]==40&&first[1]==80&&first[2]==20&&first[3]==-1);
+    double sum=0;for(int a:{4,10,20,40,80}) sum+=exp(logits[a]-10);
+    for(int k=0;k<3;k++) assert(fabs(probabilities[k]-exp(logits[first[k]]-10)/sum)<1e-6);
+    for(void* ptr:{(void*)d_logits,(void*)d_actions,(void*)d_entropy,(void*)d_probabilities,
+            (void*)d_rows,(void*)d_first,(void*)d_mask}) cudaFree(ptr);
+}
+
+static void test_setup_game() {
+    DCBranchPoint point;dc_reset(&point.game);point.colors[0]=1;point.policies[0]=0;
+    DCMove moves[DC_MAX_MOVES];assert(dc_moves(&point.game.board,1,moves)>1);
+    point.parent_action=dc_action(moves[0],1);DCGame original=point.game,next;
+    assert(dc_branch_setup_game(point,dc_action(moves[1],1),10000,&next));
+    assert(next.board.ply==1&&next.board.turn==-1);
+    assert(memcmp(&original,&point.game,sizeof(original))==0);
+    point.game={};point.game.board.turn=1;point.game.board.cells[0]=DC_KING;
+    point.game.board.cells[8]=DC_ROOK;point.game.board.cells[56]=-DC_KING;
+    point.parent_action=dc_action(DCMove{0,1,0},1);
+    assert(!dc_branch_setup_game(point,dc_action(DCMove{8,56,0},1),10000,&next));
+    assert(next.board.done&&next.board.winner==1&&!point.game.board.done);
+}
+
+int main() {
+    assert(!USE_BF16);assert(cudaSetDevice(0)==cudaSuccess);cublas_init_handle();
+    test_interior_seed_and_gradient_cut(4,false);
+    test_interior_seed_and_gradient_cut(128,true);
+    test_ranked_alternatives();test_setup_game();
+    test_live_mode(false);test_live_mode(true);
     puts("Interior RNN restore, finite differences, gradient boundaries, live two-player memory, on-policy logp/value, pool compatibility, version expiry and parallel color checks passed");
 }

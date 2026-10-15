@@ -13,7 +13,7 @@ players have recurrent carry, including frozen policies. Policy rows are grouped
 by opponent, so physical row addresses must be resolved separately for each
 player. There was no arbitrary game-plus-RNN restart facility.
 
-At an eligible pre-observation boundary, the collector saves a value copy of the
+In legacy mode, at an eligible pre-observation boundary the collector saves a value copy of the
 complete `DCGame` (board, turn, castling, en passant, clocks, repetition history),
 both colors and policy identities/versions, scripted opponent mode/RNG, and both
 players' actual pre-observation recurrent memories. Layer-strided CUDA copies
@@ -50,6 +50,39 @@ existing horizon bootstrap retain their normal alignment. The opening contribute
 data only through its original trajectory.
 
 ## Sampling and limitations
+
+### Distinct learner setup moves
+
+`branching.distinct_first_moves=1` enables the revised continuation experiment.
+Only positions where the learner is to move can be captured. The original
+trajectory's sampled move is already tried; each child takes a different
+remaining legal action in descending policy-probability order (at most
+`max_continuations`, or the number of alternatives available). The stage filters
+and requested 40/40/20 start proportions are unchanged.
+
+Capture stores both players' actual recurrent carries after they observe the
+snapshot, reusing the ordinary inference pass. Children restore those carries
+and apply their selected learner move directly to a private game copy. Both
+fogged observations and masks are regenerated from the resulting board. The
+first PPO observation is therefore one ply after the snapshot, with the frozen
+opponent to move. The setup move has no PPO action/log-probability/value/target
+row, reward, return contribution or agent-step count. Incoming rewards and
+terminal flags still close the preceding collected game. Recurrent sequence
+replay injects the same detached post-observation carry at the branch boundary;
+the setup computation has no backward path.
+
+If a setup move ends the game, its child is discarded and its result is logged
+only in `branch/setup_terminal`; it never counts as a training win. The original
+game and frozen opponent behavior are preserved. `branch/setup_moves`,
+`branch/setup_action_probability`, `branch/setup_seconds`,
+`branch/setup_training_transitions` (zero), and `branch/distinct_first_moves`
+make the setup cost and exclusion visible. In this mode
+`branch/first_action_divergence` describes the setup move and is one by
+construction; it is not evidence of better learning.
+
+The default remains zero for reproducing legacy experiments. Current shared
+training enables the option only for its branching worker and records the
+change boundary; earlier branching history used ordinary policy sampling.
 
 `[branching]` in `config/default.ini` contains all parameters. The requested
 episode start fractions are 40% initial / 40% middle / 20% end. Middle positions

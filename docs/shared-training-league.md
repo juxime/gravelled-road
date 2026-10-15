@@ -9,8 +9,29 @@ The workers train separate networks:
 | Worker | Auxiliary reconstruction | Live branching |
 |---|---:|---:|
 | baseline | off | off |
-| reconstruction | lambda = 1 | off |
-| branching | off | random, requested 40/40/20 initial/middle/end |
+| reconstruction | lambda = 0.1 (initially 1) | off |
+| branching | off | random 40/40/20 stages; distinct learner setup moves |
+
+The reconstruction coefficient changed from 1 to 0.1 after 553,648,128 cohort
+agent steps. Run `reconstruction_000009` resumes the policy and prediction head
+from that saved checkpoint; weights and head hashes were verified and an
+immutable transition copy is under `inputs/lambda-transitions`. The optimizer
+starts fresh because the native checkpoints contain weights only. The registry
+and worker record the parameter change and its step boundary; historical frozen
+bots retain their original coefficient metadata. Baseline and branching continued.
+
+Branching now opts into `branching.distinct_first_moves=1`: snapshots are captured
+only on the learner's turn, and children try the highest-probability legal moves
+not taken by the original trajectory, without replacement. The chosen move is
+reset preparation; PPO starts one ply later using both players' saved carries
+after observing the snapshot. A setup move that ends the game is discarded and
+logged separately. Stage thresholds and 40/40/20 requests are unchanged. The
+worker selects its own pinned executable so the other learners keep their
+existing binaries. See `docs/live-branching.md` for the state and loss boundaries.
+The switch occurred at 566,231,040 cohort agent steps, resuming the saved weights
+in `branching_000008` with a fresh optimizer (the checkpoint format is weights
+only). Both the transition and the prior checkpoint are preserved under
+`inputs/branching-transitions`.
 
 **Uniform-random training opponents are disabled for all three.** Every worker
 uses `env.num_bots=0`, `env.random_opponent_percent=0` and the same absolute

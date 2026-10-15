@@ -14,6 +14,8 @@ struct DCBranchPoint {
     uint64_t root=0,phase=0,policy_version[2]={},environment_rng=0;
     int policies[2]={},colors[2]={},num_bots=0,depth=0,stage=0,uses=0;
     int source_env=-1,parent_action=-1;
+    int first_actions[16]={},first_count=0;
+    float first_probabilities[16]={};
     float entropy=0;
     uint64_t observation_hash[2]={},mask_hash[2]={};
     bool ready=false;
@@ -32,15 +34,17 @@ struct DCBranchStats {
     uint64_t consumed=0,rejected_full=0,rejected_stale=0,completed=0,completion_steps=0;
     uint64_t divergent_first_actions=0,compared_first_actions=0,held=0;
     uint64_t verified_captures=0,verified_restores=0;
+    uint64_t setup_moves=0,setup_terminal=0;
     double environment_clone_seconds=0,prepare_seconds=0,rnn_clone_seconds=0;
     double selected_entropy=0,selected_ply[3]={};
+    double setup_probability=0,setup_seconds=0;
 };
 struct DCBranching {
     std::mutex mutex;
     int capacity=0,total_slots=0,max_continuations=0,max_depth=0;
     int middle_ply=0,middle_pieces=0,end_ply=0,end_pieces=0,min_pieces=0,remaining=0;
     int used[2]={};
-    bool entropy_priority=false,balance=false,verify=false;
+    bool entropy_priority=false,balance=false,verify=false,distinct_first_moves=false;
     double probabilities[3]={},capture_probability=0,random_fraction=0,color_tolerance=0;
     uint64_t phase=0,next_root=0;
     int learner_stride=0,other_stride=0;
@@ -58,7 +62,10 @@ struct DCBranching {
     std::vector<int*> entropy_rows_device;
     std::vector<int*> entropy_rows_host;
     std::vector<float*> entropy_device,entropy_host;
+    std::vector<int*> first_actions_device,first_actions_host;
+    std::vector<float*> first_probabilities_device,first_probabilities_host;
     std::vector<cudaEvent_t> copy_start,copy_end;
+    std::vector<cudaEvent_t> post_copy_start,post_copy_end;
     std::vector<bool> copied;
     DCBranchStats stats;
 };
@@ -165,6 +172,7 @@ static DCBranching* dc_branch_create(PuffeRL* p,Ini* ini) {
     b->color_tolerance=puf_ini_get(ini,"branching","episode_color_tolerance");
     b->balance=puf_ini_get(ini,"branching","balance_colors")!=0;
     b->verify=puf_ini_get(ini,"branching","verify_clones")!=0;
+    b->distinct_first_moves=puf_ini_get(ini,"branching","distinct_first_moves")!=0;
     const char* strategy=puf_ini_get_str(ini,"branching","strategy");
     assert(!strcmp(strategy,"random")||!strcmp(strategy,"entropy"));
     b->entropy_priority=!strcmp(strategy,"entropy");
@@ -184,7 +192,10 @@ static DCBranching* dc_branch_create(PuffeRL* p,Ini* ini) {
     b->rng.resize(buffers);b->entropy_rows_device.resize(buffers);
     b->entropy_rows_host.resize(buffers);
     b->entropy_device.resize(buffers);b->entropy_host.resize(buffers);
+    b->first_actions_device.resize(buffers);b->first_actions_host.resize(buffers);
+    b->first_probabilities_device.resize(buffers);b->first_probabilities_host.resize(buffers);
     b->copy_start.resize(buffers);b->copy_end.resize(buffers);b->copied.resize(buffers);
+    b->post_copy_start.resize(buffers);b->post_copy_end.resize(buffers);
     b->learner_stride=p->hypers.num_layers*p->hypers.hidden_size;
     b->other_stride=b->learner_stride;
     for(int i=1;i<p->num_policies;i++) {
@@ -206,6 +217,13 @@ static DCBranching* dc_branch_create(PuffeRL* p,Ini* ini) {
         assert(cudaHostAlloc((void**)&b->entropy_rows_host[i],count*sizeof(int),cudaHostAllocPortable)==cudaSuccess);
         assert(cudaMalloc((void**)&b->entropy_device[i],count*sizeof(float))==cudaSuccess);
         assert(cudaHostAlloc((void**)&b->entropy_host[i],count*sizeof(float),cudaHostAllocPortable)==cudaSuccess);
+        if(b->distinct_first_moves) {
+            assert(cudaMalloc((void**)&b->first_actions_device[i],count*16*sizeof(int))==cudaSuccess);
+            assert(cudaHostAlloc((void**)&b->first_actions_host[i],count*16*sizeof(int),cudaHostAllocPortable)==cudaSuccess);
+            assert(cudaMalloc((void**)&b->first_probabilities_device[i],count*16*sizeof(float))==cudaSuccess);
+            assert(cudaHostAlloc((void**)&b->first_probabilities_host[i],count*16*sizeof(float),cudaHostAllocPortable)==cudaSuccess);
+            cudaEventCreate(&b->post_copy_start[i]);cudaEventCreate(&b->post_copy_end[i]);
+        }
         cudaEventCreate(&b->copy_start[i]);cudaEventCreate(&b->copy_end[i]);
     }
     return b;
@@ -245,7 +263,8 @@ static int dc_branch_choose(PuffeRL* p,int buffer,int stage,int opponent,int bla
             int id=queue[chosen];auto& point=b->points[id];
             bool stale=point.phase!=b->phase;
             for(int side=0;side<2;side++) stale|=point.policy_version[side]!=dc_branch_policy_version(p,point.policies[side]);
-            if(stale||!point.ready||point.uses>=b->max_continuations) {
+            int limit=b->distinct_first_moves?point.first_count:b->max_continuations;
+            if(stale||!point.ready||point.uses>=limit) {
                 if(stale) b->stats.rejected_stale++;
                 queue[chosen]=queue.back();queue.pop_back();continue;
             }
@@ -253,6 +272,18 @@ static int dc_branch_choose(PuffeRL* p,int buffer,int stage,int opponent,int bla
         }
     }
     return -1;
+}
+
+// The forced learner move belongs to reset preparation, never to PPO. In this
+// mode the bank contains BOTH players' carries after observing point.game.
+// Applying an action does not advance either RNN; the resulting observations
+// are processed normally by the first collected step.
+static bool dc_branch_setup_game(const DCBranchPoint& point,int action,int max_plies,DCGame* next) {
+    assert(point.game.board.turn==point.colors[0]&&point.policies[0]==0);
+    assert(action>=0&&action<DC_NOOP&&action!=point.parent_action);
+    *next=point.game;
+    assert(dc_step(next,action,max_plies)==0&&"Invalid forced setup move");
+    return !next->board.done;
 }
 
 static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t stream) {
@@ -279,18 +310,41 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
             selected=dc_branch_choose(p,buffer,requested,env.agents[1].policy,black);
             if(selected<0) selected=dc_branch_choose(p,buffer,3-requested,env.agents[1].policy,black);
         }
+        DCGame prepared={};
+        if(b->distinct_first_moves) {
+            int attempts=0;
+            while(selected>=0) {
+                auto& point=b->points[selected];
+                int index=point.uses++;
+                assert(index<point.first_count);
+                int action=point.first_actions[index];
+                double setup_start=dc_branch_clock();
+                bool continues=dc_branch_setup_game(point,action,env.max_plies,&prepared);
+                b->stats.setup_seconds+=dc_branch_clock()-setup_start;
+                b->stats.setup_moves++;b->stats.setup_probability+=point.first_probabilities[index];
+                b->stats.compared_first_actions++;
+                b->stats.divergent_first_actions+=action!=point.parent_action;
+                if(continues) break;
+                // There is no next position to train on after a terminal setup.
+                // Do not publish its reward or count it as a collected game.
+                b->stats.setup_terminal++;
+                if(++attempts>=b->max_continuations) {selected=-1;break;}
+                selected=dc_branch_choose(p,buffer,requested,env.agents[1].policy,black);
+                if(selected<0) selected=dc_branch_choose(p,buffer,3-requested,env.agents[1].policy,black);
+            }
+        }
         meta.initialized=true;meta.steps=0;meta.captured=0;meta.pending_child=-1;
         int actual=0;
         if(selected>=0) {
             auto& point=b->points[selected];
             double copy_start=dc_branch_clock();
-            env.game=point.game;
+            env.game=b->distinct_first_moves?prepared:point.game;
             env.agent_color[0]=point.colors[0];env.agent_color[1]=point.colors[1];
             env.num_bots=point.num_bots;
             env.random_state=point.environment_rng^dc_random(&b->rng[buffer])^((uint64_t)e<<32);
-            meta.root=point.root;meta.depth=point.depth+1;meta.start_ply=point.game.board.ply;
-            meta.color=env.agent_color[0];meta.pending_child=selected;actual=point.stage;
-            point.uses++;
+            meta.root=point.root;meta.depth=point.depth+1;meta.start_ply=env.game.board.ply;
+            meta.color=env.agent_color[0];meta.pending_child=b->distinct_first_moves?-1:selected;actual=point.stage;
+            if(!b->distinct_first_moves) point.uses++;
             if(point.uses==1) b->stats.held++;
             for(int side=0;side<2;side++) {
                 assert(env.agents[side].policy==point.policies[side]);
@@ -304,8 +358,10 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
             dc_write_observations(&env);
             if(b->verify) {
                 for(int side=0;side<2;side++) {
-                    assert(dc_branch_hash(env.agents[side].observations,DC_OBS_SIZE*sizeof(float))==point.observation_hash[side]);
-                    assert(dc_branch_hash(env.agents[side].action_mask,DC_ACTIONS)==point.mask_hash[side]);
+                    if(!b->distinct_first_moves) {
+                        assert(dc_branch_hash(env.agents[side].observations,DC_OBS_SIZE*sizeof(float))==point.observation_hash[side]);
+                        assert(dc_branch_hash(env.agents[side].action_mask,DC_ACTIONS)==point.mask_hash[side]);
+                    }
                     dc_branch_verify_state(p,&env.agents[side],dc_branch_bank(b,selected,side,point.policies[side]),stream);
                 }
                 b->stats.verified_restores++;
@@ -335,6 +391,7 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
             b->stats.active_colors[env.agent_color[side]<0]+=env.game.board.turn==env.agent_color[side];
         }
         if(meta.depth>=b->max_depth||dc_branch_random(b,buffer)>=b->capture_probability) continue;
+        if(b->distinct_first_moves&&env.game.board.turn!=env.agent_color[0]) continue;
         int stage=dc_branch_stage(&env.game.board,b,env.max_plies);
         if(!stage||(meta.captured&(1<<stage))) continue;
         Agent* moving=&env.agents[env.game.board.turn==env.agent_color[0]?0:1];
@@ -350,11 +407,13 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
         for(int side=0;side<2;side++) {
             point.colors[side]=env.agent_color[side];point.policies[side]=env.agents[side].policy;
             point.policy_version[side]=dc_branch_policy_version(p,point.policies[side]);
-            dc_branch_copy_state(p,&env.agents[side],dc_branch_bank(b,slot,side,point.policies[side]),false,stream);
+            if(!b->distinct_first_moves)
+                dc_branch_copy_state(p,&env.agents[side],dc_branch_bank(b,slot,side,point.policies[side]),false,stream);
             if(b->verify) {
                 point.observation_hash[side]=dc_branch_hash(env.agents[side].observations,DC_OBS_SIZE*sizeof(float));
                 point.mask_hash[side]=dc_branch_hash(env.agents[side].action_mask,DC_ACTIONS);
-                dc_branch_verify_state(p,&env.agents[side],dc_branch_bank(b,slot,side,point.policies[side]),stream);
+                if(!b->distinct_first_moves)
+                    dc_branch_verify_state(p,&env.agents[side],dc_branch_bank(b,slot,side,point.policies[side]),stream);
             }
         }
         b->stats.environment_clone_seconds+=dc_branch_clock()-copy_start;
@@ -372,7 +431,8 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
 }
 
 __global__ static void dc_branch_entropy(const precision_t* logits,const unsigned char* mask,
-        const int* rows,float* output,int mask_size) {
+        const int* rows,float* output,int mask_size,const float* actions,
+        int* first_actions,float* first_probabilities,int max_first) {
     int point=blockIdx.x,row=rows[point],tid=threadIdx.x;
     __shared__ float maximum[256],sums[256],moments[256];
     __shared__ int counts[256];
@@ -395,15 +455,53 @@ __global__ static void dc_branch_entropy(const precision_t* logits,const unsigne
         if(tid<stride) {sums[tid]+=sums[tid+stride];moments[tid]+=moments[tid+stride];}
         __syncthreads();
     }
-    if(tid==0) output[point]=counts[0]>1?fminf(1,fmaxf(0,(logf(sums[0])+moments[0]/sums[0])/logf((float)counts[0]))):0;
+    if(tid==0) {
+        output[point]=counts[0]>1?fminf(1,fmaxf(0,(logf(sums[0])+moments[0]/sums[0])/logf((float)counts[0]))):0;
+        if(first_actions) {
+            int parent=(int)actions[row*NUM_ATNS];
+            float best[16];int chosen[16];
+            for(int k=0;k<16;k++) {best[k]=-INFINITY;chosen[k]=-1;}
+            // Softmax preserves logit ordering. Keep only the highest-probability
+            // legal alternatives; the original trajectory already tries parent.
+            for(int a=0;a<mask_size;a++) if(a!=parent&&a!=DC_NOOP&&mask[(long)row*mask_size+a]) {
+                float value=to_float(logits[(long)row*(mask_size+1)+a]);
+                for(int k=0;k<max_first;k++) if(value>best[k]) {
+                    for(int j=max_first-1;j>k;j--) {best[j]=best[j-1];chosen[j]=chosen[j-1];}
+                    best[k]=value;chosen[k]=a;break;
+                }
+            }
+            for(int k=0;k<16;k++) {
+                first_actions[point*16+k]=chosen[k];
+                first_probabilities[point*16+k]=chosen[k]>=0?expf(best[k]-maximum[0])/sums[0]:0;
+            }
+        }
+    }
 }
 static void dc_branch_measure(PuffeRL* p,int buffer,cudaStream_t stream) {
     auto* b=p->branching;int count=b->pending[buffer].size();if(!count) return;
+    if(b->distinct_first_moves) {
+        cudaEventRecord(b->post_copy_start[buffer],stream);
+        for(auto item:b->pending[buffer]) {
+            auto& point=b->points[item.slot];auto& env=p->vec->envs[item.environment];
+            assert(env.game.board.turn==env.agent_color[0]);
+            for(int side=0;side<2;side++) {
+                dc_branch_copy_state(p,&env.agents[side],dc_branch_bank(b,item.slot,side,point.policies[side]),false,stream);
+                if(b->verify) dc_branch_verify_state(p,&env.agents[side],dc_branch_bank(b,item.slot,side,point.policies[side]),stream);
+            }
+        }
+        cudaEventRecord(b->post_copy_end[buffer],stream);
+    }
     auto* acts=(DecoderActivations*)p->policies[0].buf_acts[buffer].decoder;
     dc_branch_entropy<<<count,256,0,stream>>>(acts->out.data,
         p->env.action_mask.data+(long)buffer*p->vec->agents_per_buf*DC_ACTIONS,
-        b->entropy_rows_device[buffer],b->entropy_device[buffer],DC_ACTIONS);
+        b->entropy_rows_device[buffer],b->entropy_device[buffer],DC_ACTIONS,
+        p->env.actions.data+(long)buffer*p->vec->agents_per_buf*NUM_ATNS,
+        b->first_actions_device[buffer],b->first_probabilities_device[buffer],b->max_continuations);
     cudaMemcpyAsync(b->entropy_host[buffer],b->entropy_device[buffer],count*sizeof(float),cudaMemcpyDeviceToHost,stream);
+    if(b->distinct_first_moves) {
+        cudaMemcpyAsync(b->first_actions_host[buffer],b->first_actions_device[buffer],count*16*sizeof(int),cudaMemcpyDeviceToHost,stream);
+        cudaMemcpyAsync(b->first_probabilities_host[buffer],b->first_probabilities_device[buffer],count*16*sizeof(float),cudaMemcpyDeviceToHost,stream);
+    }
 }
 static void dc_branch_publish(PuffeRL* p,int buffer,int timestep) {
     auto* b=p->branching;std::lock_guard<std::mutex> lock(b->mutex);
@@ -411,13 +509,31 @@ static void dc_branch_publish(PuffeRL* p,int buffer,int timestep) {
         float ms=0;cudaEventElapsedTime(&ms,b->copy_start[buffer],b->copy_end[buffer]);
         b->stats.rnn_clone_seconds+=ms*0.001;
     }
+    if(b->distinct_first_moves&&!b->pending[buffer].empty()) {
+        float ms=0;cudaEventElapsedTime(&ms,b->post_copy_start[buffer],b->post_copy_end[buffer]);
+        b->stats.rnn_clone_seconds+=ms*0.001;
+    }
     int index=0;
     for(auto item:b->pending[buffer]) {
-        auto& point=b->points[item.slot];point.entropy=b->entropy_host[buffer][index++];
+        auto& point=b->points[item.slot];point.entropy=b->entropy_host[buffer][index];
         assert(isfinite(point.entropy)&&point.entropy>=0&&point.entropy<=1);
         auto& env=p->vec->envs[item.environment];
         int mover=point.game.board.turn==point.colors[0]?0:1;
         point.parent_action=(int)env.agents[mover].actions[0];point.ready=true;
+        if(b->distinct_first_moves) {
+            assert(mover==0);
+            for(int k=0;k<b->max_continuations;k++) {
+                int action=b->first_actions_host[buffer][index*16+k];
+                if(action<0) break;
+                assert(action!=point.parent_action&&env.agents[0].action_mask[action]);
+                for(int j=0;j<k;j++) assert(action!=point.first_actions[j]);
+                point.first_actions[k]=action;
+                point.first_probabilities[k]=b->first_probabilities_host[buffer][index*16+k];
+                point.first_count++;
+            }
+            assert(point.first_count>0);
+        }
+        index++;
         b->queues[dc_branch_key(p,point.stage,point.policies[1],point.colors[0]<0,point.game.board.turn<0)].push_back(item.slot);
         b->stats.generated[point.stage]++;
         b->stats.generated_colors[point.colors[0]<0][point.game.board.turn<0]++;
@@ -476,6 +592,12 @@ static void dc_branch_log(PuffeRL* p,Dict* log) {
     dict_set(log,"branch/black_start_fraction",color_starts?s.starts_colors[1]/color_starts:0);
     dict_set(log,"branch/verified_captures",s.verified_captures);
     dict_set(log,"branch/verified_restores",s.verified_restores);
+    dict_set(log,"branch/distinct_first_moves",b->distinct_first_moves);
+    dict_set(log,"branch/setup_moves",s.setup_moves);
+    dict_set(log,"branch/setup_terminal",s.setup_terminal);
+    dict_set(log,"branch/setup_seconds",s.setup_seconds);
+    dict_set(log,"branch/setup_action_probability",s.setup_moves?s.setup_probability/s.setup_moves:0);
+    dict_set(log,"branch/setup_training_transitions",0);
     for(int color=0;color<2;color++) for(int turn=0;turn<2;turn++) {
         char key[128];snprintf(key,sizeof(key),"branch/generated_%s_%s_to_move",color?"black":"white",turn?"black":"white");
         dict_set(log,key,s.generated_colors[color][turn]);

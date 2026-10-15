@@ -1,0 +1,86 @@
+{
+  "cpu_tests_passed": 19,
+  "cuda_checks": [
+    "legacy_and_distinct_modes",
+    "ranked_legal_unique_alternatives",
+    "terminal_setup_discard",
+    "both_post_observation_memories",
+    "first_PPO_row_is_opponent_turn_at_snapshot_ply_plus_one",
+    "PPO_logp_value_replay",
+    "importance_ratio_one_at_lr_zero",
+    "finite_difference_gradients_and_restore_gradient_cuts",
+    "frozen_policy_unchanged",
+    "pool_version_expiry",
+    "parallel_color_balance"
+  ],
+  "smoke": {
+    "steps_per_run": 524288,
+    "network": "512x4",
+    "pool_version": 49,
+    "mean_wall_seconds": {
+      "legacy": 15.938137913588434,
+      "distinct": 15.162590632680804
+    },
+    "extra_wall_percent": -4.865984251814137,
+    "note": "ABBA smoke, same frozen weights/pool, lr=0 with full PPO; baseline and reconstruction remain on the same GPU. Not an isolated performance claim."
+  },
+  "smoke_runs": [
+    {
+      "mode": "legacy",
+      "wall_seconds": 15.560704940930009,
+      "steps": 524288,
+      "SPS": 33693.07508819489,
+      "setup_moves": 0,
+      "setup_terminal": 0,
+      "restores": 6473,
+      "setup_seconds": 0
+    },
+    {
+      "mode": "distinct",
+      "wall_seconds": 14.712278666906059,
+      "steps": 524288,
+      "SPS": 35636.08410839434,
+      "setup_moves": 5497,
+      "setup_terminal": 1137,
+      "restores": 4360,
+      "setup_seconds": 0.01285332627594471
+    },
+    {
+      "mode": "distinct",
+      "wall_seconds": 15.612902598455548,
+      "steps": 524288,
+      "SPS": 33580.431101380425,
+      "setup_moves": 5497,
+      "setup_terminal": 1137,
+      "restores": 4360,
+      "setup_seconds": 0.01233812514692545
+    },
+    {
+      "mode": "legacy",
+      "wall_seconds": 16.31557088624686,
+      "steps": 524288,
+      "SPS": 32134.2111566532,
+      "setup_moves": 0,
+      "setup_terminal": 0,
+      "restores": 6473,
+      "setup_seconds": 0
+    }
+  ],
+  "deployment": {
+    "at": "2026-10-15T04:17:02.731564+00:00",
+    "method": "branching",
+    "parameter": "branching.distinct_first_moves",
+    "from": false,
+    "to": true,
+    "effective_at_steps": 566231040,
+    "source_run": "branching_000007",
+    "resume_weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league/inputs/branching-transitions/before_distinct_setup_566231040.bin",
+    "weights_sha256": "c8da991b3dfe3213a31f931851f8b69e8c8531ac0f72d6ef00a0d863388fd1b1",
+    "trainer": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league/inputs/executables/puffer_distinct_branching",
+    "trainer_sha256": "31be99e0b8f9c31573a5ae8542680a2fb7ea63ac0666a9fcd6c2eda5261caa8c",
+    "learner_to_move_only": true,
+    "setup_action_policy": "highest_probability_legal_excluding_parent_without_replacement",
+    "train_after_setup": true,
+    "optimizer_state_restored": false
+  }
+}

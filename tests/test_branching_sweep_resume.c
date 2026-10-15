@@ -33,6 +33,11 @@ int main(void) {
     assert(sweep_history_read(&prior,&current,NULL,0,"score",NULL,&score,&cost)==1);
     puf_ini_put(&current,"branching.strategy","entropy");
     assert(sweep_history_read(&prior,&current,NULL,0,"score",NULL,&score,&cost)==-1);
+    puf_ini_put(&prior,"branching.strategy","entropy");
+    puf_ini_put(&current,"branching.distinct_first_moves","1");
+    assert(sweep_history_read(&prior,&current,NULL,0,"score",NULL,&score,&cost)==-1);
+    puf_ini_put(&prior,"branching.distinct_first_moves","1");
+    assert(sweep_history_read(&prior,&current,NULL,0,"score",NULL,&score,&cost)==1);
     puf_ini_free(&current);puf_ini_free(&prior);
     puts("Sweep histories reject mismatched branching, color and public-safety profiles");
 }

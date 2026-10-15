@@ -84,6 +84,17 @@ class SharedLeagueTests(unittest.TestCase):
         self.assertEqual(pool,shared.select_pool(archive,73))
         self.assertNotEqual(pool,shared.select_pool(archive,74))
 
+    def test_distinct_setup_moves_are_opt_in_for_the_branching_learner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            for method in shared.METHODS:
+                worker=self.worker(method)
+                self.assertNotIn('branching.distinct_first_moves',
+                    shared.training_options(folder,worker,state,524288))
+                worker['distinct_first_moves']=True
+                options=shared.training_options(folder,worker,state,524288)
+                self.assertEqual(options.get('branching.distinct_first_moves',0),int(method=='branching'))
+
     def test_promotion_preserves_head_tags_and_updates_shared_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);state=self.fixture(folder)

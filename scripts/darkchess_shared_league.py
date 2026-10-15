@@ -145,7 +145,7 @@ def training_options(folder, worker, state, steps):
     method = worker['method']
     run_id = f"{method}_{worker['runs']:06d}"
     worker_folder = folder/'workers'/method
-    return {
+    options = {
         'base.run_id': run_id, 'base.load_model_path': worker['latest_weights'],
         'base.log_dir': folder/'training', 'base.checkpoint_dir': folder/'checkpoints',
         'base.metrics_jsonl': worker_folder/'metrics'/(run_id+'.jsonl'),
@@ -174,6 +174,9 @@ def training_options(folder, worker, state, steps):
         'selfplay.checkpoint_callback': Path(__file__).resolve(),
         'selfplay.checkpoint_callback_state': worker_folder, 'teacher.enabled': 0,
     }
+    if method == 'branching' and worker.get('distinct_first_moves', False):
+        options['branching.distinct_first_moves'] = 1
+    return options
 
 
 def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
@@ -198,6 +201,7 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
         bot = current['archive'][-1]
         bot.update(method=worker['method'], worker_steps=worker['total_steps'],
                    reconstruction_lambda=worker['reconstruction_lambda'],
+                   distinct_first_moves=worker.get('distinct_first_moves', False),
                    qualified_pool_version=snapshot['version'])
         current['pool'] = [b['id'] for b in select_pool(current['archive'], current['pool_seed'])]
         current['version'] += 1
@@ -295,7 +299,7 @@ def run(args):
                           evaluation_metrics=str(metrics/(run_id+'.eval.jsonl')),
                           job=os.environ.get('SLURM_JOB_ID'), host=os.uname().nodename)
             atomic_json(worker_folder/'worker.json', worker)
-            command = [state['trainer'], 'train']+[f'--{k}={v}' for k,v in options.items()]
+            command = [worker.get('trainer',state['trainer']), 'train']+[f'--{k}={v}' for k,v in options.items()]
             log = worker_folder/(run_id+'.out')
             atomic_json(worker_folder/'active.json', {'at':league.now(), 'command':command,
                         'log':str(log), 'metrics':str(options['base.metrics_jsonl']), 'job':worker['job']})
