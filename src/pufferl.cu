@@ -327,6 +327,7 @@ typedef struct {
     float vf_coef;
     float ent_coef;
     float beta0, beta_alpha;
+    long beta_epoch_offset;
     bool power_law_entropy;
     bool teacher_enabled;
     float teacher_coef0, teacher_alpha;
@@ -1798,7 +1799,8 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     // to commit harder on what it has already learned.
     float current_ent_coef = hypers->ent_coef;
     if (hypers->power_law_entropy) {
-        current_ent_coef = puf_power_law_beta(hypers->beta0, hypers->beta_alpha, current_epoch);
+        current_ent_coef = puf_power_law_beta(hypers->beta0, hypers->beta_alpha,
+            current_epoch + hypers->beta_epoch_offset);
     } else if (hypers->anneal_ent_coef) {
         float ent_min = hypers->min_ent_coef_ratio * hypers->ent_coef;
         current_ent_coef = cosine_annealing(
@@ -2072,6 +2074,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .ent_coef = puf_ini_get(ini, "train", "ent_coef"),
         .beta0 = puf_ini_get(ini, "train", "beta0"),
         .beta_alpha = puf_ini_get(ini, "train", "beta_alpha"),
+        .beta_epoch_offset = puf_ini_get(ini, "train", "beta_epoch_offset"),
         .power_law_entropy = !strcmp(puf_ini_get_str(ini, "train", "entropy_schedule"), "power_law"),
         .teacher_enabled = puf_ini_get(ini, "teacher", "enabled") != 0,
         .teacher_coef0 = puf_ini_get(ini, "train", "teacher_coef0"),
@@ -3769,7 +3772,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             pufferl->optimizer_updates / fmax(now - pufferl->start_time, 1e-9));
         if (pufferl->hypers.power_law_entropy) {
             dict_set(&new_log, "train/entropy_beta", puf_power_law_beta(
-                pufferl->hypers.beta0, pufferl->hypers.beta_alpha, pufferl->epoch - 1));
+                pufferl->hypers.beta0, pufferl->hypers.beta_alpha,
+                pufferl->epoch - 1 + pufferl->hypers.beta_epoch_offset));
         }
         if (pufferl->hypers.teacher_enabled) {
             dict_set(&new_log, "train/teacher_coef", puf_power_law_beta(

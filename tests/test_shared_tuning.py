@@ -12,6 +12,13 @@ import tune_darkchess_shared as tuning
 
 
 class SharedTuningTests(unittest.TestCase):
+    def test_grid_stays_distinct_after_current_rate_changes(self):
+        for current in (.0001,.0003,.0006):
+            rows=tuning.candidates('baseline',current)
+            values=[changes.get('train.learning_rate',current) for _,changes in rows]
+            self.assertEqual(len(values),3)
+            self.assertEqual(set(values),{.0001,.0003,.0006})
+
     def fixture(self, folder):
         live = folder/'live'
         live.mkdir()
@@ -45,7 +52,8 @@ class SharedTuningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             protocol = tuning.prepare(root/'sweep', self.fixture(root))
-            self.assertEqual(len(protocol['trials']), 14)
+            self.assertEqual(len(protocol['trials']), 9)
+            self.assertTrue(all(set(t['overrides']) <= {'train.learning_rate'} for t in protocol['trials']))
             self.assertTrue(all(t['candidate'] == 'current' for t in protocol['trials'][:3]))
             for trial in protocol['trials']:
                 control = next(t for t in protocol['trials'] if t['method'] == trial['method']
@@ -154,22 +162,22 @@ class SharedTuningTests(unittest.TestCase):
                  patch.object(tuning.os, 'sched_setaffinity'), \
                  patch.object(tuning.subprocess, 'Popen', Process):
                 tuning.run(folder)
-                self.assertEqual(sum(cmd[1] == 'train' for cmd in launched), 14)
-                self.assertEqual(len(launched), 31)  # 14 training + 14 eval + 3 starting eval.
+                self.assertEqual(sum(cmd[1] == 'train' for cmd in launched), 9)
+                self.assertEqual(len(launched), 21)  # 9 training + 9 eval + 3 starting eval.
                 results = json.loads((folder/'results.json').read_text())
-                self.assertEqual(len(results['trials']), 14)
+                self.assertEqual(len(results['trials']), 9)
                 self.assertEqual({r['metrics']['agent_steps'] for r in results['trials']}, {2097152})
                 self.assertTrue(all(r['paired_delta_pp'] == 0 for r in results['comparison']))
                 self.assertGreater(results['used_seconds'], 0)
                 self.assertLess(results['used_seconds'], 1200)
                 tuning.run(folder)
-                self.assertEqual(len(launched), 31)
+                self.assertEqual(len(launched), 21)
                 results['used_seconds'] = 1200
                 results['starts'].pop('baseline')
                 tuning.atomic_json(folder/'results.json', results)
                 with self.assertRaisesRegex(TimeoutError, 'Cumulative'):
                     tuning.run(folder)
-                self.assertEqual(len(launched), 31)
+                self.assertEqual(len(launched), 21)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,24 @@
 # Bounded tuning of the three learners
 
+The learning-rate-only screen completed on October 15, 2026. Nine trials each
+received 2,097,152 agent steps and the same frozen eight opponents. Total
+training/evaluation process time was 644.6 seconds (10.7 minutes), sharing the
+existing GPU with production.
+
+| Learner | 0.0001 | 0.0003 control | 0.0006 |
+| --- | ---: | ---: | ---: |
+| Baseline | 78.61% | 78.32% | 84.18% |
+| Reconstruction | 98.63% | 98.83% | 98.83% |
+| Branching | 69.53% | 74.90% | 90.43% |
+
+These are single-seed, balanced-color win rates against the fixed pool, not a
+causal comparison between methods. λ and branching parameters were not varied.
+After review, the user chose **0.0006 for all three production learners**. They
+were resumed from their latest saved weights. `train.beta_epoch_offset` and the
+recorded worker epoch keep the power-law exploration schedule from resetting.
+Frozen checkpoints now record that epoch and their learning rate too. Future
+sweeps designate the active rate as the control and avoid duplicate candidates.
+
 The initial sweep is prepared separately from `logs/shared_league`. Preparing it
 copies immutable frozen models and writes commands; it starts no games or GPU
 processes. Live training keeps running. The runner has no promotion callback and
@@ -12,17 +31,13 @@ Change one factor at a time, leaving the architecture, recurrent carry, horizon
 
 | Learner | Candidates |
 | --- | --- |
-| All three | Learning rate `0.0001`, `0.0003` (current), `0.0006` |
-| Reconstruction | At current learning rate: λ `0`, `0.03`, `0.1` (current), `0.3` |
-| Branching | At current learning rate: fresh-game probability `0.1`, `0.2` (current), `0.4` |
+| All three | Learning rate `0.0001`, `0.0003` (original control), `0.0006` |
 
-There are **14 unique configurations**, because each current configuration is
-reused as its method's control. This is a small screening experiment, not a full
-grid search. Learning rate tests update size; λ tests the strength of the board
-objective; the fresh-game probability tests how much training starts from
-snapshots. Entropy/exploration, clipping, model size, and snapshot spacing are
-held fixed in this screen. If needed, exploration can be a later sweep after
-learning rate is narrowed down.
+There are **9 unique configurations**: three learning rates for each of the
+three learners. Learning rate is the only parameter varied. Reconstruction
+keeps λ=0.1 and branching retains its current settings, including 20% requested
+fresh-game starts. Entropy/exploration, clipping, model size, and snapshot spacing
+are held fixed in this screen.
 
 Branching retains learner-turn snapshots, five capture opportunities per game,
 2–4 eligible-turn spacing, three distinct untrained setup moves per snapshot,
@@ -39,9 +54,8 @@ their hashes into the experiment directory. Later production promotions do not
 change the tuning pool. There are no uniform-random opponents.
 
 For each method, every candidate uses the same latest frozen checkpoint,
-including the trained reconstruction head where applicable. λ=0 keeps the head
-enabled so that this comparison changes only the loss coefficient. All
-candidates start with a fresh optimizer and the same training seed (73). The
+including the trained reconstruction head where applicable. All candidates
+start with a fresh optimizer and the same training seed (73). The
 three methods start from different existing networks: this tunes how to
 continue each network; it cannot establish which method learns best from a
 common initialization.
@@ -56,7 +70,7 @@ start fresh for new games, then carry across rollout boundaries as in production
 the current checkpoint format does not resume in-flight games or optimizer state.
 
 Each trial gets **2,097,152 agent steps** (16 rollouts at 2,048 agents), for
-**29,360,128 agent steps** across 14 trials. Only trials that finish the full
+**18,874,368 agent steps** across 9 trials. Only trials that finish the full
 budget count. Record wall time and actual training/branching metrics alongside
 win rate to compare compute efficiency. This pilot is short and may yield no
 clear winner.
@@ -64,7 +78,7 @@ clear winner.
 Before training, evaluate each starting model; afterward, evaluate each candidate
 against exactly the same frozen eight opponents, with **128 games per opponent**
 (64 White, 64 Black) and identical evaluation seeds. That is 1,024 games per
-evaluation, and 17,408 games for the entire screen including initial checks.
+evaluation, and 12,288 games for the entire screen including initial checks.
 Selection uses mean win rate, and reports worst-opponent win rate, draw-adjusted
 score, White/Black win rates, and the difference from the matching current-setting
 control. The existing evaluator rejects invalid moves or unbalanced colors.
@@ -74,15 +88,14 @@ process at a time on the allocation's two spare physical CPU cores. Production
 learners keep their cores but share the GPU, so they may temporarily slow down.
 The runner caps **cumulative training/evaluation process time at 20 minutes**,
 including resumed invocations. It stops an unfinished command at the cap and
-does not count a partial trial. The cap may prevent completing all 14 trials;
+does not count a partial trial. The cap may prevent completing all 9 trials;
 it is not a prediction that they will all finish in 20 minutes. Completed
 training checkpoints can resume evaluation without repeating training.
 
-Do not adopt a winner based on one short seed. A follow-up should compare the
-best candidate with its current-setting control using at least two fresh
+The user approved 0.0006 after this preliminary screen. A stronger confirmation
+would compare that candidate with its original control using at least two fresh
 training seeds, longer equal budgets, fresh evaluation seeds, and direct
-color-balanced matches. That confirmation round and any production changes
-are separate from this prepared pilot.
+color-balanced matches. That confirmation round has not been run.
 
 ## Commands
 
@@ -90,14 +103,14 @@ Preparation only (safe on a CPU/login node):
 
 ```sh
 ../../.venv/bin/python scripts/tune_darkchess_shared.py prepare \
-  --state logs/shared_league --folder logs/shared_tuning_20261015
+  --state logs/shared_league --folder logs/new_lr_sweep
 ```
 
 After the sweep has been reviewed, run inside a full 8-CPU GPU allocation:
 
 ```sh
 ../../.venv/bin/python scripts/tune_darkchess_shared.py run \
-  --folder logs/shared_tuning_20261015
+  --folder logs/new_lr_sweep
 ```
 
 Do not submit a new GPU job just to prepare the sweep. `protocol.json` records

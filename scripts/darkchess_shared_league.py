@@ -193,9 +193,11 @@ def training_options(folder, worker, state, steps):
         'vec.num_policies': 9, 'vec.hist_policy_percent': 1, 'vec.league_layout': 1,
         'policy.hidden_size': state['hidden'], 'policy.num_layers': state['layers'],
         'train.gpus': 1, 'train.total_timesteps': steps, 'train.horizon': 64,
-        'train.minibatch_size': state.get('minibatch_size',32768), 'train.learning_rate': .0003,
+        'train.minibatch_size': state.get('minibatch_size',32768),
+        'train.learning_rate': worker.get('learning_rate',state.get('learning_rate',.0003)),
         'train.anneal_lr': 0, 'train.gamma': 1, 'train.gae_lambda': .95,
         'train.entropy_schedule': 'power_law', 'train.beta0': .02, 'train.beta_alpha': .5,
+        'train.beta_epoch_offset': worker.get('entropy_schedule_epoch',0),
         'auxiliary.board_reconstruction': int(method == 'reconstruction'),
         'auxiliary.head_load': 'auto', 'train.reconstruction_lambda': worker['reconstruction_lambda'],
         'branching.enabled': int(method == 'branching'), 'branching.strategy': 'random',
@@ -239,6 +241,8 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
         league.freeze(folder, current, weights, probe, confirmation)
         bot = current['archive'][-1]
         bot.update(method=worker['method'], worker_steps=worker['total_steps'],
+                   learning_rate=worker.get('learning_rate',current.get('learning_rate',.0003)),
+                   entropy_schedule_epoch=worker.get('entropy_schedule_epoch',0),
                    reconstruction_lambda=worker['reconstruction_lambda'],
                    distinct_first_moves=worker.get('distinct_first_moves', False),
                    branching_options=copy.deepcopy(worker.get('branching_options',{})),
@@ -273,11 +277,16 @@ def checkpoint(args):
         folder = Path(worker['shared_state'])
         worker.update(latest_weights=str(args.weights.resolve()),
                       total_steps=worker['run_base_steps']+args.step, updated_at=league.now())
+        worker['entropy_schedule_epoch'] = worker.get('run_entropy_epoch_offset',0) + args.step//worker.get('rollout_steps',2048*64)
         worker['checks'] += 1
         worker['checkpoints_since_evaluation'] = worker.get('checkpoints_since_evaluation',0)+1
         atomic_json(worker_path, worker)  # Recovery checkpoint survives a killed evaluation.
         if (folder/'STOP').exists() or (worker_folder/'STOP').exists():
             worker['status'] = 'stopped';atomic_json(worker_path, worker)
+            return 3
+        if worker.pop('restart_requested',None):
+            worker['status'] = 'restarting';atomic_json(worker_path,worker)
+            prune_checkpoints(folder,worker,args.weights)
             return 3
         with league.locked(folder):
             state = load(folder)
@@ -354,6 +363,8 @@ def run(args):
             worker['runs'] += 1
             worker['run_base_steps'] = worker['total_steps']
             options = training_options(folder, worker, state, args.steps)
+            worker['run_entropy_epoch_offset'] = options['train.beta_epoch_offset']
+            worker['rollout_steps'] = options['vec.total_agents']*options['train.horizon']
             run_id = options['base.run_id']
             metrics = worker_folder/'metrics'
             metrics.mkdir(exist_ok=True)

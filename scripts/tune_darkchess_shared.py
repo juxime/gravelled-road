@@ -20,18 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
 
 
-def candidates(method):
-    rows = [('current', {}), ('lr_1e4', {'train.learning_rate': .0001}),
-            ('lr_6e4', {'train.learning_rate': .0006})]
-    if method == 'reconstruction':
-        rows += [(f'lambda_{value:g}', {'train.reconstruction_lambda': value})
-                 for value in (0, .03, .3)]
-    if method == 'branching':
-        for fresh in (.1, .4):
-            rows.append((f'fresh_{fresh:g}', {'branching.initial_probability': fresh,
-                'branching.middle_probability': (1-fresh)*2/3,
-                'branching.end_probability': (1-fresh)/3}))
-    return rows
+def candidates(method, current=.0003):
+    names = { .0001:'lr_1e4', .0003:'lr_3e4', .0006:'lr_6e4' }
+    return [('current', {})]+[(name, {'train.learning_rate': rate})
+                             for rate,name in names.items() if rate != current]
 
 
 def prepare(folder, state_folder, steps=2097152, games=128, minutes=20, seeds=(73,)):
@@ -111,7 +103,7 @@ def prepare(folder, state_folder, steps=2097152, games=128, minutes=20, seeds=(7
         local_steps = int(Path(bot['source']).stem)
         if local_steps <= 0 or local_steps % rollout:
             raise ValueError('Cannot infer the frozen checkpoint entropy phase')
-        epoch = local_steps//rollout-1
+        epoch = bot.get('entropy_schedule_epoch',local_steps//rollout)-1
         entropy = .02/(1+epoch)**.5
         starts[method] = dict(id=bot['id'], weights=weights, sha256=bot['sha256'],
                              entropy_epoch=epoch, entropy_coefficient=entropy)
@@ -130,7 +122,8 @@ def prepare(folder, state_folder, steps=2097152, games=128, minutes=20, seeds=(7
                  ROOT/'scripts/evaluate_darkchess_paragons.py'):
         pinned[str(path)] = digest(path)
     trials = [dict(id=f'{method}_{name}_s{seed}', method=method, candidate=name, seed=seed, overrides=changes)
-              for seed in seeds for method in shared.METHODS for name, changes in candidates(method)]
+              for seed in seeds for method in shared.METHODS
+              for name, changes in candidates(method,training[method]['train.learning_rate'])]
     random.Random(20261015).shuffle(trials)
     trials.sort(key=lambda t: t['candidate'] != 'current')
     protocol = dict(format=1, created_at=league.now(), source_state=str(state_folder),

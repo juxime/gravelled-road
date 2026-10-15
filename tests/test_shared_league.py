@@ -18,6 +18,35 @@ from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_learning_rate_and_entropy_phase_are_explicit_on_resume(self):
+        worker=self.worker('baseline')
+        worker['entropy_schedule_epoch']=19920
+        options=shared.training_options(Path('/tmp/tuning'),worker,
+            dict(hidden=512,layers=4,learning_rate=.0006),131072)
+        self.assertEqual(options['train.learning_rate'],.0006)
+        self.assertEqual(options['train.beta_epoch_offset'],19920)
+        self.assertEqual(options['train.beta0'],.02)
+        self.assertEqual(options['train.beta_alpha'],.5)
+        self.assertEqual(options['base.reset_every_horizon'],0)
+
+    def test_requested_restart_saves_weights_and_entropy_phase_without_evaluation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state,directory=self.checkpoint_fixture(folder)
+            worker=json.loads((directory/'worker.json').read_text())
+            worker.update(restart_requested='learning_rate',run_entropy_epoch_offset=100,
+                          rollout_steps=10)
+            atomic_json(directory/'worker.json',worker)
+            weights=folder/'checkpoints/darkchess/baseline_000001/0000000000000020.bin'
+            weights.parent.mkdir(parents=True);weights.write_bytes(b'safe checkpoint')
+            with patch.object(shared.league,'evaluate') as evaluate:
+                self.assertEqual(shared.checkpoint(SimpleNamespace(state=directory,weights=weights,step=20)),3)
+            evaluate.assert_not_called()
+            worker=json.loads((directory/'worker.json').read_text())
+            self.assertEqual(worker['latest_weights'],str(weights.resolve()))
+            self.assertEqual(worker['entropy_schedule_epoch'],102)
+            self.assertNotIn('restart_requested',worker)
+            self.assertEqual(worker['status'],'restarting')
+
     def test_cpu_plan_keeps_smt_siblings_together_and_workers_disjoint(self):
         available=set(range(16))
         topology={cpu:(0,cpu%8) for cpu in available}
