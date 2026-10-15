@@ -454,6 +454,15 @@ def complete_pretraining(folder, slot, plan):
             reconstruction_lambda=.1,learning_rate=.0006,entropy_schedule_epoch=plan['entropy_epoch'],
             pretraining={**plan,'status':'complete','completed_at':league.now(),'result_sha256':digest(result_path)},
             replacement_backup=str(backup),trainer=old.get('trainer') or load(folder)['trainer'])
+        if plan.get('preserve_worker_history'):
+            # A fresh-data continuation changes weights, not the learner's PPO
+            # identity, accumulated steps, run numbering or exploration clock.
+            replacement={**old,**{key:replacement[key] for key in
+                ('latest_weights','status','pretraining','replacement_backup')}}
+            replacement['last_evaluation']=None
+            replacement.pop('last_evaluation_checkpoint',None)
+            replacement['checks_since_pretraining']=0
+            replacement['checkpoints_since_evaluation']=0
         with league.locked(folder):
             state=load(folder)
             state.setdefault('learner_transitions',[]).append(dict(at=league.now(),slot=slot,

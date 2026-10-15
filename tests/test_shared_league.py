@@ -18,6 +18,31 @@ from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_fresh_pretraining_continuation_preserves_ppo_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);self.fixture(folder)
+            directory=folder/'workers/branching';directory.mkdir(parents=True)
+            old=folder/'old.bin';old.write_bytes(b'latest PPO weights')
+            Path(str(old)+'.recon').write_bytes(b'old head')
+            source=folder/'pretrained.bin';source.write_bytes(b'fresh teacher weights')
+            Path(str(source)+'.recon').write_bytes(b'new head')
+            result=folder/'result.json'
+            atomic_json(result,dict(status='complete',weights=str(source),sha256=digest(source),updates=20))
+            plan=dict(id='fresh-test',result=str(result),entropy_epoch=999,preserve_worker_history=True)
+            worker=self.worker('branching');worker.update(latest_weights=str(old),pretraining=plan,
+                pool_version=0,trainer='native',algorithm='reconstruction',variant='pretrained_reconstruction',
+                reconstruction_lambda=.1,entropy_schedule_epoch=4320,total_steps=12582912,runs=1,
+                last_evaluation={'stale':True},checkpoints_since_evaluation=2)
+            atomic_json(directory/'worker.json',worker);(directory/'STOP').write_text('pretraining:fresh-test\n')
+            shared.complete_pretraining(folder,'branching',plan)
+            replacement=json.loads((directory/'worker.json').read_text())
+            for key in ('total_steps','runs','entropy_schedule_epoch','algorithm','variant','reconstruction_lambda'):
+                self.assertEqual(replacement[key],worker[key])
+            self.assertEqual(Path(replacement['latest_weights']).read_bytes(),b'fresh teacher weights')
+            self.assertIsNone(replacement['last_evaluation'])
+            self.assertEqual(replacement['checkpoints_since_evaluation'],0)
+            self.assertFalse((directory/'STOP').exists())
+
     def test_completed_pretraining_replaces_only_paused_slot_and_preserves_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);state=self.fixture(folder)
