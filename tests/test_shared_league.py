@@ -13,10 +13,47 @@ from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 import darkchess_shared_league as shared
+import darkchess_shared_resumer as resumer
 from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_cpu_plan_keeps_smt_siblings_together_and_workers_disjoint(self):
+        available=set(range(16))
+        topology={cpu:(0,cpu%8) for cpu in available}
+        plan=shared.worker_cpu_affinities(available,2,topology)
+        self.assertEqual(plan,dict(baseline=[0,1,8,9],reconstruction=[2,3,10,11],branching=[4,5,12,13]))
+        assigned=[]
+        for cpus in plan.values():
+            self.assertEqual(len({topology[cpu] for cpu in cpus}),2)
+            for cpu in cpus:self.assertIn(cpu^8,cpus)
+            assigned+=cpus
+        self.assertEqual(len(assigned),len(set(assigned)))
+        self.assertEqual(available-set(assigned),{6,7,14,15})
+
+    def test_narrow_slurm_step_cannot_silently_reintroduce_cpu_overlap(self):
+        available={0,1,8,9}
+        topology={cpu:(0,cpu%8) for cpu in available}
+        with self.assertRaisesRegex(ValueError,'6 physical CPU cores'):
+            shared.worker_cpu_affinities(available,2,topology)
+
+    def test_worker_affinity_is_applied_and_recorded(self):
+        plan=dict(baseline=[0,8],reconstruction=[1,9],branching=[2,10])
+        with patch.object(shared,'worker_cpu_affinities',return_value=plan),\
+             patch.object(shared.os,'sched_getaffinity',side_effect=[set(range(16)),{1,9}]),\
+             patch.object(shared.os,'sched_setaffinity') as bind:
+            placement=shared.bind_worker_cpu({'cpu_cores_per_worker':1},'reconstruction')
+        bind.assert_called_once_with(0,[1,9])
+        self.assertEqual(placement['affinity'],[1,9]);self.assertEqual(placement['cores_per_worker'],1)
+        with patch.object(shared.os,'sched_setaffinity') as bind:
+            self.assertIsNone(shared.bind_worker_cpu({},'baseline'));bind.assert_not_called()
+
+    def test_resumer_launches_full_allocation_before_worker_binding(self):
+        command=resumer.training_step_command('123',Path('/tmp/example-state'))
+        self.assertIn('--cpus-per-task=8',command);self.assertIn('--cpu-bind=none',command)
+        self.assertIn('--overlap',command);self.assertIn('--gres=gpu:1',command)
+        self.assertIn('--jobid=123',command);self.assertEqual(command[-1],'/tmp/example-state')
+
     def test_one_failed_learner_restarts_without_terminating_healthy_workers(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)

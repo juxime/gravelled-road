@@ -132,6 +132,33 @@ CUDA graphs are disabled in this shared deployment. Checkpoints occur every
 shared; this deployment avoids requesting three additional GPUs. The three
 initially submitted separate GPU jobs were cancelled.
 
+CPU placement is now explicit: `cpu_cores_per_worker=2` assigns each learner two
+disjoint physical cores, retaining the allocated SMT siblings of those cores.
+The other two allocated cores remain available for supervision. The worker
+manager, trainer and child processes inherit that assignment. The planner
+discovers physical package/core IDs from the current allocation; it does not
+reuse node-specific CPU numbers after a requeue. Worker and active-run metadata
+record each assignment. Before this correction, baseline could use all eight
+cores while separately resumed reconstruction and branching steps both used
+the same two cores, so their historical throughput comparison was uneven.
+
+Every shared group or individual resume must enter a full eight-CPU step with
+`--cpu-bind=none`; the Python worker then applies its own two-core assignment.
+These overlapping steps use the existing allocation, not extra CPU/GPU jobs.
+A narrow step fails before training rather than silently reintroducing overlap.
+The CPU-only resumer uses the full-step launch. Baseline's running manager and
+trainer were bound live, preserving its optimizer. Reconstruction and branching
+resumed saved weights (including the reconstruction head) with fresh optimizers;
+the transition and immutable copies are recorded under `logs/shared_league`.
+
+Initial medians after the correction were about 46k baseline, 47k reconstruction
+and 41k branching agent steps/second. These are observational rates on a shared
+GPU, not isolated algorithm timings or matched learning budgets. Historical
+step totals, optimizer resets and moving opponent pools still differ; use
+matched starting weights, a fixed benchmark and explicit future budgets for a
+controlled strategy comparison. `reports/equal-cpu-placement.json` records the
+transition, actual thread affinities and measurements.
+
 A CPU-only resumer (one CPU and 512 MB, **no GPU**; current ID in `jobs.json`) maintains a
 standby step inside that same allocation. Group and worker locks prevent
 duplicate training. If the GPU allocation requeues, the resumer waits for it to
@@ -187,7 +214,7 @@ The hosted shared feed is stored separately from the retired single-learner feed
 To restart the group manually inside the allocation (only if it is stopped):
 
 ```bash
-srun --jobid=25859930 --overlap --ntasks=1 --cpus-per-task=8 --mem=32G --gres=gpu:1 \
+srun --jobid=25859930 --overlap --ntasks=1 --cpus-per-task=8 --cpu-bind=none --mem=32G --gres=gpu:1 \
   bash scripts/darkchess_shared_group.sh \
   /orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league
 ```

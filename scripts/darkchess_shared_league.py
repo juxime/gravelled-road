@@ -20,6 +20,37 @@ PYTHON = ROOT.parents[1] / '.venv/bin/python'
 METHODS = ('baseline', 'reconstruction', 'branching')
 
 
+def worker_cpu_affinities(available, cores_per_worker, topology=None):
+    """Assign disjoint physical cores, retaining their allocated SMT siblings."""
+    if isinstance(cores_per_worker,bool) or not isinstance(cores_per_worker,int) or cores_per_worker<1:
+        raise ValueError('cpu_cores_per_worker must be a positive integer')
+    cores={}
+    for cpu in sorted(available):
+        if topology is None:
+            folder=Path(f'/sys/devices/system/cpu/cpu{cpu}/topology')
+            key=tuple(int((folder/name).read_text()) for name in ('physical_package_id','core_id'))
+        else:key=topology[cpu]
+        cores.setdefault(key,[]).append(cpu)
+    required=len(METHODS)*cores_per_worker
+    if len(cores)<required:
+        raise ValueError(f'Need {required} physical CPU cores for the shared learners; '
+                         f'only {len(cores)} available. Launch the shared group or worker '
+                         'inside a full 8-CPU step, not a narrow per-worker step.')
+    groups=[cores[key] for key in sorted(cores)]
+    return {method:sorted(cpu for group in groups[index*cores_per_worker:(index+1)*cores_per_worker]
+                          for cpu in group) for index,method in enumerate(METHODS)}
+
+
+def bind_worker_cpu(state, method):
+    count=state.get('cpu_cores_per_worker')
+    if count is None:return None
+    plan=worker_cpu_affinities(os.sched_getaffinity(0),count)
+    os.sched_setaffinity(0,plan[method])
+    actual=sorted(os.sched_getaffinity(0))
+    if actual!=plan[method]:raise RuntimeError('Scheduler did not grant the assigned worker CPUs')
+    return dict(cores_per_worker=count,affinity=actual,policy='disjoint_physical_cores')
+
+
 def select_pool(archive, seed):
     """Four newest; four random older, covering missing methods when possible."""
     recent = list(reversed(archive[-4:]))
@@ -106,6 +137,7 @@ def prepare(args):
              'version': 0, 'checks': 0, 'total_steps': 0, 'created_at': league.now(),
              'total_agents': 2048, 'minibatch_size': 8192, 'num_buffers': 1,
              'threads_per_worker': 2, 'checkpoint_interval': 48, 'cudagraphs': 0,
+             'cpu_cores_per_worker': 2,
              'evaluation_every_checkpoints': args.evaluation_every_checkpoints,
              'deployment': 'three_workers_one_gpu',
              'selection': selection, 'source_registry': str(args.source_registry.resolve()),
@@ -312,6 +344,7 @@ def run(args):
     folder = args.state.resolve()
     worker_folder = folder/'workers'/args.worker
     with league.locked(worker_folder, 'run.lock'):
+        placement=bind_worker_cpu(load(folder),args.worker)
         while not (folder/'STOP').exists() and not (worker_folder/'STOP').exists():
             with league.locked(folder):
                 state = load(folder);verify(state);publish(folder, state)
@@ -327,14 +360,18 @@ def run(args):
             worker.update(status='starting', run_id=run_id, pool_version=state['version'],
                           evaluation_metrics=str(metrics/(run_id+'.eval.jsonl')),
                           job=os.environ.get('SLURM_JOB_ID'), host=os.uname().nodename)
+            if placement is not None:worker['cpu_placement']=placement
             atomic_json(worker_folder/'worker.json', worker)
             command = [worker.get('trainer',state['trainer']), 'train']+[f'--{k}={v}' for k,v in options.items()]
             log = worker_folder/(run_id+'.out')
             atomic_json(worker_folder/'active.json', {'at':league.now(), 'command':command,
-                        'log':str(log), 'metrics':str(options['base.metrics_jsonl']), 'job':worker['job']})
+                        'log':str(log), 'metrics':str(options['base.metrics_jsonl']), 'job':worker['job'],
+                        'cpu_placement':placement})
             environment = dict(os.environ)
             environment['PATH'] = str(PYTHON.parent)+os.pathsep+environment['PATH']
             environment['OMP_NUM_THREADS'] = str(state.get('threads_per_worker',8))
+            environment['OPENBLAS_NUM_THREADS']='1'
+            environment['MKL_NUM_THREADS']='1'
             bridges = []
             with log.open('a') as stream:
                 process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=stream,

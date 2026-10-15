@@ -1,0 +1,682 @@
+{
+  "before": {
+    "baseline": {
+      "pid": 2364039,
+      "run": "baseline_000009",
+      "total_steps": 2485125120,
+      "samples": 20,
+      "median": {
+        "SPS": 59813.7605601363,
+        "perf/rollout": 2.006414294242859,
+        "perf/eval_model": 1.8136736154556274,
+        "perf/eval_env": 0.14732683449983597,
+        "perf/train": 0.18352588266134262
+      }
+    },
+    "reconstruction": {
+      "pid": 2403677,
+      "run": "reconstruction_000009",
+      "total_steps": 1855979520,
+      "samples": 20,
+      "median": {
+        "SPS": 39439.04742882362,
+        "perf/rollout": 3.0797208547592163,
+        "perf/eval_model": 2.189793109893799,
+        "perf/eval_env": 0.8461098372936249,
+        "perf/train": 0.22963250428438187
+      }
+    },
+    "branching": {
+      "pid": 2702929,
+      "run": "branching_000010",
+      "total_steps": 1686110208,
+      "samples": 20,
+      "median": {
+        "SPS": 36490.16005836791,
+        "perf/rollout": 3.3722492456436157,
+        "perf/eval_model": 2.3538758754730225,
+        "perf/eval_env": 0.8127951323986053,
+        "perf/train": 0.21509888768196106
+      }
+    }
+  },
+  "transition": {
+    "at": "2026-10-15T13:06:12.487992+00:00",
+    "host": "node1804",
+    "plan": {
+      "baseline": [
+        3,
+        4,
+        51,
+        52
+      ],
+      "reconstruction": [
+        5,
+        8,
+        53,
+        56
+      ],
+      "branching": [
+        9,
+        10,
+        57,
+        58
+      ]
+    },
+    "physical_cores_per_worker": 2,
+    "threads_per_worker": 2,
+    "events": [
+      {
+        "at": "2026-10-15T13:06:12.360322+00:00",
+        "method": "reconstruction",
+        "parameter": "cpu_placement",
+        "restart": true,
+        "optimizer_preserved": false,
+        "effective_at_steps": 1862270976,
+        "source_run": "reconstruction_000009",
+        "source_weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league/checkpoints/darkchess/reconstruction_000009/0000001308622848.bin",
+        "resume_weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league/inputs/cpu-placement-transitions/reconstruction_1862270976.bin",
+        "weights_sha256": "079e51f0e9ff8cb354f931d67fa7eb7cc2dca6c7507826ec745425758db9cacd",
+        "placement": {
+          "cores_per_worker": 2,
+          "affinity": [
+            5,
+            8,
+            53,
+            56
+          ],
+          "policy": "disjoint_physical_cores"
+        }
+      },
+      {
+        "at": "2026-10-15T13:06:12.484994+00:00",
+        "method": "branching",
+        "parameter": "cpu_placement",
+        "restart": true,
+        "optimizer_preserved": false,
+        "effective_at_steps": 1692401664,
+        "source_run": "branching_000010",
+        "source_weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league/checkpoints/darkchess/branching_000010/0000000106954752.bin",
+        "resume_weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league/inputs/cpu-placement-transitions/branching_1692401664.bin",
+        "weights_sha256": "fa137c0979a2c738938a542a8f54604eff54b85557ad28e7cd9d4d5cd26284c7",
+        "placement": {
+          "cores_per_worker": 2,
+          "affinity": [
+            9,
+            10,
+            57,
+            58
+          ],
+          "policy": "disjoint_physical_cores"
+        }
+      }
+    ],
+    "limitation": "Historical training budgets differ. GPU remains shared; future measured rates are not isolated method benchmarks."
+  },
+  "baseline_live_binding": {
+    "at": "2026-10-15T13:06:41.662275+00:00",
+    "method": "baseline",
+    "parameter": "cpu_placement",
+    "restart": false,
+    "optimizer_preserved": true,
+    "effective_at_saved_steps": 2503999488,
+    "pid": 2364039,
+    "manager_pid": 2364038,
+    "threads": [
+      {
+        "pid": 2364038,
+        "tid": 2364038,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364039,
+        "tid": 2364039,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364039,
+        "tid": 2364044,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364039,
+        "tid": 2364045,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364039,
+        "tid": 2364046,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364039,
+        "tid": 2364047,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364039,
+        "tid": 2364048,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364039,
+        "tid": 2364051,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364040,
+        "tid": 2364040,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364040,
+        "tid": 2364043,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364040,
+        "tid": 2364050,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364041,
+        "tid": 2364041,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364041,
+        "tid": 2364042,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      },
+      {
+        "pid": 2364041,
+        "tid": 2364049,
+        "before": [
+          3,
+          4,
+          5,
+          8,
+          9,
+          10,
+          11,
+          20,
+          51,
+          52,
+          53,
+          56,
+          57,
+          58,
+          59,
+          68
+        ],
+        "after": [
+          3,
+          4,
+          51,
+          52
+        ]
+      }
+    ],
+    "placement": {
+      "cores_per_worker": 2,
+      "affinity": [
+        3,
+        4,
+        51,
+        52
+      ],
+      "policy": "disjoint_physical_cores"
+    }
+  },
+  "actual_affinities": {
+    "baseline": {
+      "pid": 2364039,
+      "status": "training",
+      "affinity": [
+        3,
+        4,
+        51,
+        52
+      ],
+      "thread_affinities": [
+        [
+          3,
+          4,
+          51,
+          52
+        ]
+      ],
+      "thread_count": 7,
+      "cpuset": "3-5,8-11,20,51-53,56-59,68",
+      "job_cpuset": "3-5,8-11,20,51-53,56-59,68",
+      "cgroup": "12:devices:/slurm/uid_256339/job_25859930/step_9/task_0\n11:rdma:/\n10:net_cls,net_prio:/\n9:blkio:/system.slice/slurmd.service\n8:cpu,cpuacct:/slurm/uid_256339/job_25859930/step_9/task_0\n7:perf_event:/\n6:memory:/slurm/uid_256339/job_25859930/step_9/task_0\n5:pids:/system.slice/slurmd.service\n4:hugetlb:/\n3:cpuset:/slurm/uid_256339/job_25859930/step_9/task_0\n2:freezer:/slurm/uid_256339/job_25859930/step_9\n1:name=systemd:/system.slice/slurmd.service"
+    },
+    "reconstruction": {
+      "pid": 2723140,
+      "status": "training",
+      "affinity": [
+        5,
+        8,
+        53,
+        56
+      ],
+      "thread_affinities": [
+        [
+          5,
+          8,
+          53,
+          56
+        ]
+      ],
+      "thread_count": 7,
+      "cpuset": "3-5,8-11,20,51-53,56-59,68",
+      "job_cpuset": "3-5,8-11,20,51-53,56-59,68",
+      "cgroup": "12:devices:/slurm/uid_256339/job_25859930/step_31/task_0\n11:rdma:/\n10:net_cls,net_prio:/\n9:blkio:/system.slice/slurmd.service\n8:cpu,cpuacct:/slurm/uid_256339/job_25859930/step_31/task_0\n7:perf_event:/\n6:memory:/slurm/uid_256339/job_25859930/step_31/task_0\n5:pids:/system.slice/slurmd.service\n4:hugetlb:/\n3:cpuset:/slurm/uid_256339/job_25859930/step_31/task_0\n2:freezer:/slurm/uid_256339/job_25859930/step_31\n1:name=systemd:/system.slice/slurmd.service"
+    },
+    "branching": {
+      "pid": 2723228,
+      "status": "training",
+      "affinity": [
+        9,
+        10,
+        57,
+        58
+      ],
+      "thread_affinities": [
+        [
+          9,
+          10,
+          57,
+          58
+        ]
+      ],
+      "thread_count": 7,
+      "cpuset": "3-5,8-11,20,51-53,56-59,68",
+      "job_cpuset": "3-5,8-11,20,51-53,56-59,68",
+      "cgroup": "12:devices:/slurm/uid_256339/job_25859930/step_32/task_0\n11:rdma:/\n10:net_cls,net_prio:/\n9:blkio:/system.slice/slurmd.service\n8:cpu,cpuacct:/slurm/uid_256339/job_25859930/step_32/task_0\n7:perf_event:/\n6:memory:/slurm/uid_256339/job_25859930/step_32/task_0\n5:pids:/system.slice/slurmd.service\n4:hugetlb:/\n3:cpuset:/slurm/uid_256339/job_25859930/step_32/task_0\n2:freezer:/slurm/uid_256339/job_25859930/step_32\n1:name=systemd:/system.slice/slurmd.service"
+    }
+  },
+  "after": {
+    "since": 1792069616.662275,
+    "workers": {
+      "baseline": {
+        "status": "training",
+        "pid": 2364039,
+        "run": "baseline_000009",
+        "samples": 23,
+        "placement": {
+          "cores_per_worker": 2,
+          "affinity": [
+            3,
+            4,
+            51,
+            52
+          ],
+          "policy": "disjoint_physical_cores"
+        },
+        "median": {
+          "SPS": 45909.9808,
+          "perf/rollout": 2.6184,
+          "perf/eval_model": 2.3314,
+          "perf/eval_env": 0.2407,
+          "perf/train": 0.2284
+        },
+        "invalids": 0
+      },
+      "reconstruction": {
+        "status": "training",
+        "pid": 2723140,
+        "run": "reconstruction_000010",
+        "samples": 23,
+        "placement": {
+          "cores_per_worker": 2,
+          "affinity": [
+            5,
+            8,
+            53,
+            56
+          ],
+          "policy": "disjoint_physical_cores"
+        },
+        "median": {
+          "SPS": 47033.693,
+          "perf/rollout": 2.5431,
+          "perf/eval_model": 2.2659,
+          "perf/eval_env": 0.2278,
+          "perf/train": 0.2411
+        },
+        "invalids": 0
+      },
+      "branching": {
+        "status": "training",
+        "pid": 2723228,
+        "run": "branching_000011",
+        "samples": 21,
+        "placement": {
+          "cores_per_worker": 2,
+          "affinity": [
+            9,
+            10,
+            57,
+            58
+          ],
+          "policy": "disjoint_physical_cores"
+        },
+        "median": {
+          "SPS": 41470.7108,
+          "perf/rollout": 2.9206,
+          "perf/eval_model": 2.4856,
+          "perf/eval_env": 0.2438,
+          "perf/train": 0.2279
+        },
+        "invalids": 0
+      }
+    }
+  },
+  "focused_tests_passed": 27,
+  "limits": [
+    "CPU entitlement is now equal; GPU scheduling remains shared.",
+    "Baseline optimizer was preserved; reconstruction and branching restart weights/head only with fresh optimizers.",
+    "Historical training budgets and optimizer schedules remain unequal; these are not controlled learning-method results.",
+    "Early median throughput reflects different policies, games and shared GPU load."
+  ]
+}

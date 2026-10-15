@@ -9,6 +9,12 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 
 
+def training_step_command(allocation,state):
+    return ['srun','--jobid='+allocation,'--overlap','--ntasks=1',
+            '--cpus-per-task=8','--cpu-bind=none','--mem=32G','--gres=gpu:1','bash',
+            str(ROOT/'scripts/darkchess_shared_group.sh'),str(state.resolve())]
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--allocation',required=True)
@@ -22,9 +28,7 @@ def main():
         if state!='RUNNING':time.sleep(15);continue
         environment={k:v for k,v in os.environ.items() if not k.startswith('SLURM_') or k=='SLURM_CONF'}
         environment.pop('CUDA_VISIBLE_DEVICES',None)
-        command=['srun','--jobid='+args.allocation,'--overlap','--ntasks=1',
-                 '--cpus-per-task=8','--mem=32G','--gres=gpu:1','bash',
-                 str(ROOT/'scripts/darkchess_shared_group.sh'),str(args.state.resolve())]
+        command=training_step_command(args.allocation,args.state)
         started=time.monotonic()
         result=subprocess.run(command,cwd=ROOT,env=environment)
         if result.returncode==0:break
