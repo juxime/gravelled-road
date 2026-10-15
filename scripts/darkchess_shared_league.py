@@ -361,7 +361,8 @@ def run(args):
         placement=bind_worker_cpu(load(folder),args.worker)
         pending=json.loads((worker_folder/'worker.json').read_text()).get('pretraining')
         if pending and pending.get('status')!='complete':
-            complete_pretraining(folder,args.worker,pending)
+            if complete_pretraining(folder,args.worker,pending) is False:
+                return 0
         elif pending and (worker_folder/'STOP').exists():
             if (worker_folder/'STOP').read_text().strip()=='pretraining:'+pending['id']:
                 (worker_folder/'STOP').unlink()
@@ -420,6 +421,23 @@ def run(args):
     return 0
 
 
+def pretraining_handoff_passes(result, plan):
+    required=plan.get('minimum_teacher_accuracy')
+    if required is None:return result.get('status')=='complete'
+    selection=result.get('selected_validation',{})
+    teacher=selection.get('teacher',selection.get('lc0',{}))
+    reference=result.get('expert_reference',{})
+    expert=selection.get('expert',{})
+    return (result.get('status')=='complete' and result.get('target_reached') is True
+        and result.get('stop_reason')=='target_accuracy'
+        and teacher.get('teacher_accuracy',-1)>=required
+        and selection.get('fresh_pretraining_accuracy',-1)>=required
+        and selection.get('fresh_pretraining_n',0)>=plan.get('minimum_fresh_labels',2048)
+        and selection.get('expert_consistent') is True
+        and expert.get('human_accuracy',-1)>=reference.get('human_accuracy',2)-plan.get('expert_accuracy_drop',.02)
+        and expert.get('human_ce',float('inf'))<=reference.get('human_ce',-1)*(1+plan.get('expert_ce_increase',.10)))
+
+
 def complete_pretraining(folder, slot, plan):
     """Resume the authorized offline phase, then replace only this saved slot."""
     directory=folder/'workers'/slot
@@ -437,6 +455,16 @@ def complete_pretraining(folder, slot, plan):
         with (directory/'pretraining.out').open('a') as stream:
             subprocess.run(plan['command'],cwd=plan['cwd'],stdout=stream,stderr=subprocess.STDOUT,check=True)
     result=json.loads(result_path.read_text())
+    if plan.get('minimum_teacher_accuracy') is not None and not pretraining_handoff_passes(result,plan):
+        with league.locked(directory,'checkpoint.lock'):
+            worker=json.loads((directory/'worker.json').read_text())
+            worker['status']='pretraining_paused'
+            worker['pretraining']={**plan,'status':'paused','hold_reason':result.get('stop_reason','accuracy_gate_not_met'),
+                'result_sha256':digest(result_path),'paused_at':league.now()}
+            atomic_json(directory/'worker.json',worker)
+        print(json.dumps(dict(event='pretraining_handoff_held',slot=slot,
+            required_accuracy=plan['minimum_teacher_accuracy'],reason=worker['pretraining']['hold_reason'])),flush=True)
+        return False
     source=Path(result['weights'])
     if result.get('status')!='complete' or digest(source)!=result['sha256'] or not Path(str(source)+'.recon').is_file():
         raise ValueError('Invalid completed reconstruction pretraining artifact')

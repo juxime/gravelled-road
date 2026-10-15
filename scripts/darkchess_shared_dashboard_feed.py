@@ -105,7 +105,10 @@ class Collector:
                         'lc0Accuracy':check.get('validation',{}).get('teacher_accuracy'),
                         'freshAccuracy':progress.get('fresh_pretraining_accuracy'),
                         'expertBadChecks':progress.get('expert_bad_checks',0),
-                        'maximumHours':plan.get('maximum_gpu_seconds',21600)/3600})
+                        'targetAccuracy':progress.get('target_accuracy',plan.get('target_accuracy',.8)),
+                        'continueUntilTarget':plan.get('continue_until_target',False),
+                        'learningRate':progress.get('learning_rate'),
+                        'maximumHours':None if plan.get('continue_until_target') else (plan.get('maximum_gpu_seconds') or 21600)/3600})
             active_path = directory / "active.json"
             active = json.loads(active_path.read_text()) if active_path.exists() else {}
             metrics_path = Path(active.get("metrics", directory / "missing.jsonl")).resolve()

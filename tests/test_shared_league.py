@@ -18,6 +18,34 @@ from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_accuracy_handoff_requires_both_scores_and_expert_consistency(self):
+        plan=dict(minimum_teacher_accuracy=.6,minimum_fresh_labels=2048)
+        result=dict(status='complete',target_reached=True,stop_reason='target_accuracy',
+            expert_reference=dict(human_accuracy=.3,human_ce=3.),selected_validation=dict(
+                teacher=dict(teacher_accuracy=.61),fresh_pretraining_accuracy=.62,
+                fresh_pretraining_n=2100,expert_consistent=True,expert=dict(human_accuracy=.3,human_ce=3.)))
+        self.assertTrue(shared.pretraining_handoff_passes(result,plan))
+        for key,value in [('teacher',dict(teacher_accuracy=.59)),('fresh_pretraining_accuracy',.59),
+                ('fresh_pretraining_n',100),('expert_consistent',False),('expert',dict(human_accuracy=.25,human_ce=3.))]:
+            changed=copy.deepcopy(result);changed['selected_validation'][key]=value
+            self.assertFalse(shared.pretraining_handoff_passes(changed,plan))
+        for key,value in [('status','paused'),('stop_reason','time_limit'),('target_reached',False)]:
+            self.assertFalse(shared.pretraining_handoff_passes({**result,key:value},plan))
+
+    def test_expert_stop_holds_learner_without_returning_to_ppo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);self.fixture(folder);directory=folder/'workers/branching';directory.mkdir(parents=True)
+            result=folder/'result.json';atomic_json(result,dict(status='paused',stop_reason='expert_consistency_guard'))
+            plan=dict(id='gated',result=str(result),minimum_teacher_accuracy=.6)
+            worker=self.worker('branching');worker.update(pretraining=plan,status='pretraining')
+            atomic_json(directory/'worker.json',worker);(directory/'STOP').write_text('pretraining:gated\n')
+            self.assertFalse(shared.complete_pretraining(folder,'branching',plan))
+            held=json.loads((directory/'worker.json').read_text())
+            self.assertEqual(held['status'],'pretraining_paused')
+            self.assertEqual(held['latest_weights'],worker['latest_weights'])
+            self.assertEqual(held['total_steps'],worker['total_steps'])
+            self.assertTrue((directory/'STOP').exists())
+
     def test_fresh_pretraining_continuation_preserves_ppo_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);self.fixture(folder)
