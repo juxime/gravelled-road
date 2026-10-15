@@ -64,7 +64,7 @@ class Collector:
             raw=json.loads((directory/'worker.json').read_text())
             plan=raw.get('pretraining')
             if plan:
-                worker['pretrainingSource']='fresh_lc0' if plan.get('human_weight')==0 and plan.get('lc0_weight')==1 else 'mixed_expert_lc0'
+                worker['pretrainingSource']='fresh_stockfish' if plan.get('stockfish_weight')==1 else 'fresh_lc0' if plan.get('human_weight')==0 and plan.get('lc0_weight')==1 else 'mixed_expert_lc0'
             if plan and plan.get('status')!='complete':
                 preparing=worker['status']=='preparing_pretraining_data'
                 progress_path=Path(plan['dataset_manifest']).parent/'progress.json' if preparing else Path(plan['progress'])
@@ -91,6 +91,9 @@ class Collector:
                         'humanLabels':label_stats.get('human_labels',0),'teacherLabels':label_stats.get('teacher_labels',0),
                         'updates':progress.get('updates',0),'bestValidationCE':progress.get('best_validation_ce'),
                         'mode':worker['pretrainingSource'],
+                        'teacherName':progress.get('teacher_name',plan.get('teacher_name','Lc0')),
+                        'teacherAccuracy':check.get('validation',{}).get('teacher_accuracy'),
+                        'freshPositionsPerSecond':label_stats.get('teacher_labels',0)/max(progress.get('phase_elapsed_seconds',progress.get('elapsed_seconds',0)),1),
                         'expertAccuracy':check.get('expert_validation',{}).get('human_accuracy'),
                         'expertReferenceAccuracy':progress.get('expert_reference',{}).get('human_accuracy'),
                         'lc0Accuracy':check.get('validation',{}).get('teacher_accuracy'),
@@ -140,7 +143,8 @@ class Collector:
                     configuration={"recent": 4, "older": 4, "probeGames": state["probe_games"],
                                    "confirmationGames": state["confirmation_games"],
                                    "reconstructionLambda": state["reconstruction_lambda"],
-                                   "checkpointEvery": state["checkpoint_interval"] * state["total_agents"] * 64})
+                                   "checkpointEvery": state["checkpoint_interval"] * state["total_agents"] * 64,
+                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','move_probability','depth','nodes')} if state.get('engine_opponent') else None})
         return data
 
 
