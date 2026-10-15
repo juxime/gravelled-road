@@ -450,10 +450,18 @@ def complete_pretraining(folder, slot, plan):
             worker['status']='preparing_pretraining_data';atomic_json(directory/'worker.json',worker)
             with (directory/'pretraining-data.out').open('a') as stream:
                 subprocess.run(plan['prepare_command'],cwd=plan['cwd'],stdout=stream,stderr=subprocess.STDOUT,check=True)
-        worker=json.loads((directory/'worker.json').read_text())
-        worker['status']='pretraining';atomic_json(directory/'worker.json',worker)
         with (directory/'pretraining.out').open('a') as stream:
-            subprocess.run(plan['command'],cwd=plan['cwd'],stdout=stream,stderr=subprocess.STDOUT,check=True)
+            process=subprocess.Popen(plan['command'],cwd=plan['cwd'],stdout=stream,stderr=subprocess.STDOUT)
+            worker=json.loads((directory/'worker.json').read_text())
+            worker.update(status='pretraining',pid=process.pid,pretraining_pid=process.pid,
+                manager_pid=os.getpid(),host=os.uname().nodename,updated_at=league.now())
+            atomic_json(directory/'worker.json',worker)
+            code=process.wait()
+            if code:
+                worker=json.loads((directory/'worker.json').read_text())
+                worker.update(status='pretraining_failed',pretraining_returncode=code,updated_at=league.now())
+                atomic_json(directory/'worker.json',worker)
+                raise subprocess.CalledProcessError(code,plan['command'])
     result=json.loads(result_path.read_text())
     if plan.get('minimum_teacher_accuracy') is not None and not pretraining_handoff_passes(result,plan):
         with league.locked(directory,'checkpoint.lock'):
@@ -531,7 +539,7 @@ def run_group(args):
         failures={method:0 for method in METHODS}
         def launch(method):
             output=(folder/'workers'/method/'manager.out').open('a')
-            process=subprocess.Popen([str(PYTHON),str(Path(__file__).resolve()),'run',
+            process=subprocess.Popen([str(PYTHON),str(ROOT/'scripts/darkchess_worker_supervisor.py'),
                 '--state',str(folder),'--worker',method,'--steps',str(args.steps)],
                 cwd=ROOT,stdout=output,stderr=subprocess.STDOUT)
             output.close()

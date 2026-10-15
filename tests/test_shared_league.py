@@ -18,6 +18,20 @@ from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_pretraining_failure_records_actual_pid_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);self.fixture(folder);directory=folder/'workers/branching';directory.mkdir(parents=True)
+            plan=dict(id='fresh',result=str(folder/'missing.json'),command=['fake-trainer'],cwd=str(folder))
+            worker=self.worker('branching');worker.update(pretraining=plan,status='ready')
+            atomic_json(directory/'worker.json',worker)
+            process=SimpleNamespace(pid=1234,wait=lambda:-9)
+            with patch.object(shared.subprocess,'Popen',return_value=process):
+                with self.assertRaises(shared.subprocess.CalledProcessError):
+                    shared.complete_pretraining(folder,'branching',plan)
+            saved=json.loads((directory/'worker.json').read_text())
+            self.assertEqual(saved['pid'],1234);self.assertEqual(saved['pretraining_pid'],1234)
+            self.assertEqual(saved['status'],'pretraining_failed');self.assertEqual(saved['pretraining_returncode'],-9)
+
     def test_accuracy_handoff_requires_both_scores_and_expert_consistency(self):
         plan=dict(minimum_teacher_accuracy=.6,minimum_fresh_labels=2048)
         result=dict(status='complete',target_reached=True,stop_reason='target_accuracy',

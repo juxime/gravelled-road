@@ -253,3 +253,30 @@ and no trajectory branching. Its PPO counters start fresh and its exploration
 schedule continues from the reconstruction initialization. It uses the same
 shared pool and 90% promotion rules. Immutable archives identify the new variant
 while their `slot` field preserves sampler coverage of the three live workers.
+
+## Persistent worker recovery
+
+The current fresh-Stockfish pretrainer continues until 60% on both held-out and
+fresh pre-update move agreement; its former six-hour duration now controls only
+the learning-rate decay. The expert check remains evaluation-only. An expert
+regression pauses this slot and cannot return a below-target model to PPO.
+
+`scripts/darkchess_worker_supervisor.py` supervises one worker, restores its saved
+model and optimizer after unexpected exits, and restarts a pretrainer whose
+progress file has not advanced for ten minutes. The normal group launcher now
+uses these supervisors after allocation requeue. A separately restarted worker
+can use `--daemon` to detach from the interactive session. A supervisor lock and
+the worker's run lock prevent duplicate training; a healthy external manager is
+left running. Recovery backs off between retries and does not exhaust a small
+restart allowance during a temporary configuration or allocation issue.
+
+An expert pause or explicit STOP is respected. The internal `pretraining:ID`
+marker permits offline training while preventing premature PPO handoff. Logs
+live in each worker's `supervisor.out` and `manager.out`; `supervisor.json`
+records the manager PID. Pretraining now records its actual PID and unexpected
+exit status instead of leaving an obsolete PPO PID in `worker.json`.
+
+On October 15, a separately launched pretrainer disappeared without an expert
+stop result. Its progress had been idle for approximately 25 minutes when found.
+It resumed at roughly 1.80 million Stockfish labels under the detached supervisor;
+the original baseline and reconstruction process IDs were preserved.
