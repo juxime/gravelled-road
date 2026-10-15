@@ -273,8 +273,8 @@ class Student(nn.Module):
         temporary = Path(str(path)+'.tmp')
         np.concatenate(pieces).tofile(temporary)
         if self.reconstruction is not None:
-            head = np.concatenate([self.reconstruction.weight.detach().numpy().reshape(-1),
-                                   self.reconstruction.bias.detach().numpy()]).astype('<f4')
+            head = np.concatenate([self.reconstruction.weight.detach().cpu().numpy().reshape(-1),
+                                   self.reconstruction.bias.detach().cpu().numpy()]).astype('<f4')
             if not np.isfinite(head).all():
                 raise ValueError('Refusing to save nonfinite reconstruction head')
             Path(str(path)+'.recon').write_bytes(struct.pack('<4I', 0x44435231, 1, self.hidden, 448)+head.tobytes())

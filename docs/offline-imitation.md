@@ -160,3 +160,79 @@ matching configuration from the shared-training worktree:
 
 The recovery runner records immutable inputs and skips completed arms when
 invoked again with the same protocol.
+
+## Expanded expert reconstruction run (October 15)
+
+The user requested a larger GPU pretraining phase followed by replacing the
+branching learner. Branching was paused at its next durable checkpoint; baseline
+and the original reconstruction learner continue. The new learner starts from a
+separate copy of the current reconstruction checkpoint, including its auxiliary
+head and recorded entropy epoch. Its loss is exactly 50% mean expert-move CE +
+50% mean Lc0-move CE + 0.1 hidden-board CE. Updates require labels from both
+imitation sources. No full-board fields enter the student forward pass.
+
+The larger public corpus is the released Chess.com fog archive in
+[opowell/obscuro-chess](https://github.com/opowell/obscuro-chess/blob/3d41b35eb8100aa06acd993fe5bbbf9357cd538d/fow-crawl-2026-08-06T17-38-19-279Z.json).
+The source export contains 3,156 records, of which 3,152 have move lists. The
+experiment stores its exact source and SHA-256, rather than relying on the
+moving repository branch. The duplicate export in battle-simulator was checked
+and is the same corpus, so it adds no games. Direct Chess.com client/archive
+access returned HTTP 403 in this environment; no larger distinct verified
+collection has been obtained.
+
+After the user's request for more data, the original 2200-only filter was
+expanded to the archive's documented top-20 usernames plus any other seat rated
+at least 2200. Historical ratings of those named players can be below 2200.
+Only these seats supply human targets. Both seats supply cached Lc0 targets;
+weaker opponents' recorded choices are not imitated. Replaying native-rule
+prefixes gives:
+
+| Quantity | Count |
+| --- | ---: |
+| Selected distinct game IDs | 2,978 |
+| Native-compatible plies / Lc0 label opportunities | 170,937 |
+| Expert-human move targets | 100,145 |
+| Distinct teacher contexts (position and full history) | 155,180 |
+| Games ending before the archive's end under our native rule | 1,851 |
+
+These are audited opportunities, not a claim that label generation has already
+finished. The original pilot had 1,024 teacher targets. Queries remain cheap
+single-node Lc0 policy suggestions, not deep searches. The cache is reused for
+duplicate contexts and interrupted preparation. Fog SAN is resolved against
+native moves; trailing resignation/time-out glyphs are removed, while malformed
+middle tokens are counted and stop the trajectory. Both colors of a game stay
+in the same held-out fold (20% of games).
+
+The isolated CUDA PyTorch environment trains the same 512-wide, four-layer
+MinGRU with 16 complete game/color sequences per batch, truncated backpropagation
+through 32-frame chunks, and recurrent carry between chunks. Adam starts at
+0.0006 and decays to 0.0001. The phase is capped at six hours of GPU pretraining
+or 50,000 optimizer updates. Every 500 updates it validates on held-out games;
+eight checks without a 0.001 CE improvement stop it earlier. The best held-out
+policy-loss checkpoint is selected. This criterion does not guarantee stronger
+play; the user explicitly authorized an initial strength drop followed by PPO.
+
+The cap applies after CPU label preparation. All computation stays within the
+existing allocation, using the paused worker's two physical CPU cores. CUDA
+allocations are limited to 20% of GPU memory. `resume.pt` saves optimizer state,
+weights, progress and elapsed training time so a requeued allocation can resume.
+The source value decoder row is preserved during imitation; shared features can
+still change its predictions.
+
+The shared manager holds a persisted pretraining plan in the legacy `branching`
+slot. It prepares data, runs GPU imitation, verifies and copies the resulting
+policy/head, backs up the paused branching worker and weights, then switches
+that slot to `algorithm=reconstruction`, `variant=pretrained_reconstruction`.
+This is a separate third learner; the original reconstruction worker is untouched.
+Its PPO learning rate is 0.0006 and reconstruction lambda is 0.1, with branching
+disabled. Normal 90% qualification and the shared four-recent/four-older pool
+continue. Frozen models record both their variant and CPU slot so pool coverage
+does not mistake the replacement for a missing worker.
+
+Artifacts are under `logs/expert_reconstruction_20261015`: `corpus-audit.json`,
+`transition-plan.json`, `dataset-expanded/progress.json`, and, once training
+starts, `pretraining/progress.json` and `pretraining/result.json`. The source and
+starting weights are pinned under `inputs/`. Targeted tests cover expert-seat
+filtering, two-sided teacher labeling, the 50/50 loss, recurrent gradients and a
+checkpoint-preserving handoff. A real two-update CUDA imitation run and a native
+131,072-step reconstruction PPO continuation both passed.
