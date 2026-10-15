@@ -1,0 +1,37 @@
+{
+  "allocation": "25859930",
+  "deployment": "three independent learners on one existing L40S GPU",
+  "profile": {
+    "total_agents": 2048,
+    "minibatch_size": 8192,
+    "num_buffers": 1,
+    "threads_per_worker": 2,
+    "cudagraphs": 0,
+    "checkpoint_steps": 6291456
+  },
+  "workers": [
+    "baseline",
+    "reconstruction",
+    "branching"
+  ],
+  "reconstruction_lambda": 1,
+  "uniform_training_fraction": 0,
+  "promotion": {
+    "minimum_wins_per_opponent": 0.9,
+    "probe_games": 256,
+    "confirmation_games": 1024,
+    "fresh_confirmation_seed": true,
+    "stale_pool_qualifications_rejected": true
+  },
+  "validation": {
+    "cpu_tests": 18,
+    "production_smoke_workers": 3,
+    "recurrent_cuda_regression": "passed"
+  },
+  "fixes": [
+    "Explicit bounded GPU recurrent-state copies",
+    "PPO CUDA completion error check",
+    "Graph-free single-buffer packed deployment",
+    "Independent worker restarts"
+  ]
+}

@@ -100,6 +100,14 @@ static int dc_branch_desired_black(DCBranching* b,int buffer,int current_color) 
     return bias==0?dc_branch_random(b,buffer)<0.5:bias<0;
 }
 
+__global__ static void dc_branch_state_copy(precision_t* actual,precision_t* bank,
+        int rows,int hidden,int layers,bool restore) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=layers*hidden) return;
+    int address=(i/hidden)*rows*hidden+i%hidden;
+    if(restore) actual[address]=bank[i];
+    else bank[i]=actual[address];
+}
 static void dc_branch_copy_state(PuffeRL* p,Agent* agent,precision_t* bank,
         bool restore,cudaStream_t stream) {
     int physical=dc_branch_physical(p,agent),buffer=physical/p->vec->agents_per_buf;
@@ -108,12 +116,13 @@ static void dc_branch_copy_state(PuffeRL* p,Agent* agent,precision_t* bank,
     int layers=state.shape[0],rows=state.shape[1],hidden=state.shape[2];
     precision_t* actual=state.data+(long)relative*hidden;
     assert(relative>=0&&relative<rows);
-    if(restore)
-        assert(cudaMemcpy2DAsync(actual,rows*hidden*sizeof(precision_t),bank,hidden*sizeof(precision_t),
-            hidden*sizeof(precision_t),layers,cudaMemcpyDeviceToDevice,stream)==cudaSuccess);
-    else
-        assert(cudaMemcpy2DAsync(bank,hidden*sizeof(precision_t),actual,rows*hidden*sizeof(precision_t),
-            hidden*sizeof(precision_t),layers,cudaMemcpyDeviceToDevice,stream)==cudaSuccess);
+    dc_branch_state_copy<<<(layers*hidden+255)/256,256,0,stream>>>(actual,bank,rows,hidden,layers,restore);
+    cudaError_t status=cudaGetLastError();
+    if(status!=cudaSuccess) {
+        fprintf(stderr,"Branch RNN copy failed: %s (%d), restore=%d policy=%d buffer=%d row=%d/%d layers=%d hidden=%d actual=%p bank=%p\n",
+            cudaGetErrorString(status),(int)status,restore,agent->policy,buffer,relative,rows,layers,hidden,actual,bank);
+        abort();
+    }
 }
 static precision_t* dc_branch_bank(DCBranching* b,int slot,int side,int policy) {
     return policy==0?b->restore_states+(long)(2*slot+side)*b->learner_stride

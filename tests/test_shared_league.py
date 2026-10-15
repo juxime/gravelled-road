@@ -1,0 +1,144 @@
+import concurrent.futures
+import configparser
+import copy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT/'scripts'))
+import darkchess_shared_league as shared
+from evaluate_darkchess_paragons import atomic_json,digest
+
+
+class SharedLeagueTests(unittest.TestCase):
+    def test_one_failed_learner_restarts_without_terminating_healthy_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            for method in shared.METHODS:(folder/'workers'/method).mkdir(parents=True)
+            tick=[0];launched=[]
+            class Process:
+                def __init__(self,method,fail):self.method=method;self.fail=fail;self.terminated=False
+                def poll(self):return 1 if self.fail else None if tick[0]<3 else 0
+                def terminate(self):self.terminated=True
+                def wait(self,timeout=None):return 0
+            def launch(command,**kwargs):
+                method=command[command.index('--worker')+1]
+                process=Process(method,method=='branching' and not any(p.method=='branching' for p in launched))
+                launched.append(process);return process
+            with patch.object(shared.subprocess,'Popen',side_effect=launch),patch.object(shared.time,'sleep',side_effect=lambda _:tick.__setitem__(0,tick[0]+1)):
+                shared.run_group(SimpleNamespace(state=folder,steps=524288))
+            self.assertEqual([p.method for p in launched],['baseline','reconstruction','branching','branching'])
+            self.assertTrue(all(not p.terminated for p in launched))
+
+    def fixture(self,folder):
+        archive=[]
+        for index in range(12):
+            path=folder/f'old_{index}.bin';path.write_bytes(f'old {index}'.encode())
+            archive.append(dict(id=f'b{index:04d}',weights=str(path),sha256=digest(path),method='baseline'))
+        state=dict(archive=archive,pool_seed=73,pool=[b['id'] for b in shared.select_pool(archive,73)],
+                   version=0,seed=73,total_steps=0,threshold=.9,hidden=512,layers=4)
+        atomic_json(folder/'registry.json',state)
+        return state
+
+    def reports(self,path,state):
+        rows=[dict(name=name,wins=90,draws=0,losses=10,invalids=0,
+                   white=[45,0,5],black=[45,0,5]) for name in state['pool']]
+        report=dict(games_per_opponent=100,opponents=rows,sha256=digest(path),pool_id='same_pool',seed=73)
+        return report,dict(report,seed=74)
+
+    def worker(self,method):
+        return dict(method=method,total_steps=100,reconstruction_lambda=int(method=='reconstruction'),
+                    latest_weights='/checkpoint.bin',seed=73,runs=1)
+
+    def test_all_methods_share_only_neural_pool_and_differ_in_the_intended_features(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder);shared.publish(folder,state)
+            config=configparser.ConfigParser(interpolation=None);config.read(folder/'training_pool.ini')
+            self.assertEqual(len([s for s in config.sections() if s.startswith('opponent.')]),8)
+            self.assertTrue(all(config[s]['weights']!='uniform_random' for s in config if s.startswith('opponent.')))
+            paths=[]
+            for method in shared.METHODS:
+                options=shared.training_options(folder,self.worker(method),state,524288)
+                paths.append(options['selfplay.external_pool'])
+                self.assertEqual(options['env.random_opponent_percent'],0)
+                self.assertEqual(options['env.num_bots'],0)
+                self.assertEqual(options['env.visible_king_safety'],0)
+                self.assertEqual(options['auxiliary.board_reconstruction'],int(method=='reconstruction'))
+                self.assertEqual(options['train.reconstruction_lambda'],int(method=='reconstruction'))
+                self.assertEqual(options['branching.enabled'],int(method=='branching'))
+                self.assertEqual(options['auxiliary.head_load'],'auto')
+            self.assertEqual(len(set(paths)),1)
+
+    def test_recent_and_random_older_pool_preserves_method_coverage(self):
+        archive=[dict(id=f'b{i}',method='reconstruction' if i==0 else 'branching' if i==1 else 'baseline')
+                 for i in range(20)]
+        pool=shared.select_pool(archive,73)
+        self.assertEqual(pool[:4],list(reversed(archive[-4:])))
+        self.assertEqual(len({b['id'] for b in pool}),8)
+        self.assertEqual({b['method'] for b in pool},set(shared.METHODS))
+        self.assertEqual(pool,shared.select_pool(archive,73))
+        self.assertNotEqual(pool,shared.select_pool(archive,74))
+
+    def test_promotion_preserves_head_tags_and_updates_shared_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            weights=folder/'aux.bin';weights.write_bytes(b'aux policy')
+            Path(str(weights)+'.recon').write_bytes(b'aux head')
+            report,confirmation=self.reports(weights,state)
+            result=shared.commit_promotion(folder,state,self.worker('reconstruction'),weights,report,confirmation)
+            latest=shared.load(folder)
+            self.assertEqual(result,'b0012');self.assertEqual(latest['version'],1)
+            bot=latest['archive'][-1]
+            self.assertEqual(bot['method'],'reconstruction')
+            self.assertEqual(Path(bot['weights']+'.recon').read_bytes(),b'aux head')
+            self.assertEqual(Path(bot['weights']).stat().st_mode&0o222,0)
+            config=configparser.ConfigParser(interpolation=None);config.read(folder/'training_pool.ini')
+            self.assertEqual(config['opponent.slot0']['bot_id'],'b0012')
+            self.assertEqual(config['shared']['version'],'1')
+            newer=folder/'branch.bin';newer.write_bytes(b'branch policy')
+            probe,confirm=self.reports(newer,state)
+            self.assertEqual(shared.commit_promotion(folder,state,self.worker('branching'),newer,probe,confirm),'pool_changed')
+            self.assertEqual(shared.load(folder)['version'],1)
+
+    def test_simultaneous_qualifications_cannot_promote_against_a_stale_pool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            def attempt(method):
+                weights=folder/(method+'.bin');weights.write_bytes(method.encode())
+                report,confirm=self.reports(weights,state)
+                return shared.commit_promotion(folder,state,self.worker(method),weights,report,confirm)
+            with concurrent.futures.ThreadPoolExecutor(2) as executor:
+                results=list(executor.map(attempt,['baseline','branching']))
+            self.assertEqual(sorted(results),['b0012','pool_changed'])
+            latest=shared.load(folder)
+            self.assertEqual(latest['version'],1)
+            self.assertEqual(len(latest['archive']),13)
+
+    def test_failed_confirmation_never_enters_the_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            weights=folder/'weak.bin';weights.write_bytes(b'weak')
+            report,confirm=self.reports(weights,state)
+            confirm=copy.deepcopy(confirm);confirm['opponents'][0].update(wins=88,losses=12,white=[44,0,6],black=[44,0,6])
+            with self.assertRaises(ValueError):
+                shared.commit_promotion(folder,state,self.worker('baseline'),weights,report,confirm)
+            self.assertEqual(shared.load(folder)['version'],0)
+
+    def test_uncommitted_copy_after_preemption_cannot_block_new_promotions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            pending=folder/'archive/b0012.bin';pending.parent.mkdir()
+            pending.write_bytes(b'interrupted promotion')
+            weights=folder/'candidate.bin';weights.write_bytes(b'qualified policy')
+            report,confirm=self.reports(weights,state)
+            shared.commit_promotion(folder,state,self.worker('branching'),weights,report,confirm)
+            self.assertEqual(pending.read_bytes(),b'qualified policy')
+            self.assertEqual(next((folder/'orphans').glob('*.bin')).read_bytes(),b'interrupted promotion')
+
+
+if __name__=='__main__':unittest.main()

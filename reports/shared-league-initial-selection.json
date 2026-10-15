@@ -1,0 +1,79 @@
+{
+  "pool": [
+    "b0018",
+    "b0017",
+    "b0016",
+    "b0015",
+    "b0000",
+    "b0005",
+    "b0013",
+    "b0007"
+  ],
+  "candidates": [
+    {
+      "name": "latest_frozen",
+      "source": "/orcd/home/002/jumeng/gravel-road/logs/darkchess_checkpoint_league/archive/b0018.bin",
+      "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/latest_frozen.bin",
+      "sha256": "679221c6e7bf928689774a9fc262e28c411f5b11e4b9a574085a80551c7924aa",
+      "mean_score": 0.8697509765625,
+      "minimum_win_rate": 0.5
+    },
+    {
+      "name": "guarded_continuation",
+      "source": "/orcd/home/002/jumeng/gravel-road/experiments/color-balance/logs/visible_safety_continuation_20261014/checkpoints/darkchess/visible_safety_balanced/0000000100663296.bin",
+      "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/guarded_continuation.bin",
+      "sha256": "4181017ba9cd48da77f2a12220cfc0b86475c969a12a1f1455652107b28d0718",
+      "mean_score": 0.17822265625,
+      "minimum_win_rate": 0.0
+    },
+    {
+      "name": "branching_73",
+      "source": "/orcd/home/002/jumeng/gravel-road/experiments/live-branching/logs/branching_pilot_v2_20261014/checkpoints/darkchess/random_seed_73/0000000012582912.bin",
+      "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/branching_73.bin",
+      "sha256": "ecad673344c04ed79973784542c89765ce14a4b77a5dbdcca30bfd79f11426b7",
+      "mean_score": 0.16650390625,
+      "minimum_win_rate": 0.0
+    },
+    {
+      "name": "branching_137",
+      "source": "/orcd/home/002/jumeng/gravel-road/experiments/live-branching/logs/branching_pilot_v2_20261014/checkpoints/darkchess/random_seed_137/0000000012582912.bin",
+      "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/branching_137.bin",
+      "sha256": "8ff320d010082b13ea98809a9d94165cad0230a8abee46c86b5c0962c004d969",
+      "mean_score": 0.1654052734375,
+      "minimum_win_rate": 0.0
+    },
+    {
+      "name": "auxiliary_73",
+      "source": "/orcd/home/002/jumeng/gravel-road/experiments/board-reconstruction/logs/reconstruction_lambda_pilot_20261014/checkpoints/darkchess/lambda_1_seed_73/0000000025165824.bin",
+      "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/auxiliary_73.bin",
+      "sha256": "2d7c8b88a356cfc2529702a3c89629e7bc5ec5029ab3c46ecab6afca71f29a39",
+      "mean_score": 0.24658203125,
+      "minimum_win_rate": 0.0
+    },
+    {
+      "name": "auxiliary_137",
+      "source": "/orcd/home/002/jumeng/gravel-road/experiments/board-reconstruction/logs/reconstruction_lambda_pilot_20261014/checkpoints/darkchess/lambda_1_seed_137/0000000025165824.bin",
+      "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/auxiliary_137.bin",
+      "sha256": "2672debbe6edff4866875679e275b2577e025f2a8ae67184023b8c2ae3291f48",
+      "mean_score": 0.2470703125,
+      "minimum_win_rate": 0.0
+    },
+    {
+      "name": "latest_learner",
+      "source": "/orcd/home/002/jumeng/gravel-road/logs/darkchess_checkpoint_league/checkpoints/darkchess/league_000001/0000002478833664.bin",
+      "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/latest_learner.bin",
+      "sha256": "480a0c6f58fd06029f99afbda13f78ad4e6e7d146961c7513c595733dd54e3ca",
+      "mean_score": 0.967041015625,
+      "minimum_win_rate": 0.853515625
+    }
+  ],
+  "best": {
+    "name": "latest_learner",
+    "source": "/orcd/home/002/jumeng/gravel-road/logs/darkchess_checkpoint_league/checkpoints/darkchess/league_000001/0000002478833664.bin",
+    "weights": "/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/initial_selection/latest_learner.bin",
+    "sha256": "480a0c6f58fd06029f99afbda13f78ad4e6e7d146961c7513c595733dd54e3ca",
+    "mean_score": 0.967041015625,
+    "minimum_win_rate": 0.853515625
+  },
+  "original_final_steps": 2578448384
+}

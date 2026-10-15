@@ -26,7 +26,7 @@ class ScalarWriter:
         self.writer.close()
 
 
-def consume(path, writer, offset=0):
+def consume(path, writer, offset=0, step_offset=0):
     if not path.exists():
         return offset
     with path.open() as stream:
@@ -38,7 +38,7 @@ def consume(path, writer, offset=0):
                 return position
             record=json.loads(line)
             metrics=record["metrics"]
-            writer.write(metrics,metrics.get("agent_steps",0),record.get("wall_time"))
+            writer.write(metrics,metrics.get("agent_steps",0)+step_offset,record.get("wall_time"))
 
 
 def main():
@@ -47,18 +47,19 @@ def main():
     parser.add_argument("--logdir",type=Path,required=True)
     parser.add_argument("--follow",action="store_true")
     parser.add_argument("--pid",type=int)
+    parser.add_argument("--step-offset",type=int,default=0)
     args=parser.parse_args()
     writer=ScalarWriter(args.logdir)
     try:
         offset=0
         while True:
-            offset=consume(args.jsonl,writer,offset)
+            offset=consume(args.jsonl,writer,offset,args.step_offset)
             if not args.follow:
                 break
             if args.pid:
                 try:os.kill(args.pid,0)
                 except ProcessLookupError:
-                    consume(args.jsonl,writer,offset)
+                    consume(args.jsonl,writer,offset,args.step_offset)
                     break
             time.sleep(0.5)
     finally:

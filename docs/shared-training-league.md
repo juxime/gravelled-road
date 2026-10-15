@@ -1,0 +1,132 @@
+# Three learners with one shared frozen pool
+
+Branch: `codex/shared-training-league`. State lives in
+`logs/shared_league` in this worktree. The previous single-learner job stopped
+cleanly at checkpoint `0000002478833664.bin`; its original archive is preserved.
+
+The workers train separate networks:
+
+| Worker | Auxiliary reconstruction | Live branching |
+|---|---:|---:|
+| baseline | off | off |
+| reconstruction | lambda = 1 | off |
+| branching | off | random, requested 40/40/20 initial/middle/end |
+
+**Uniform-random training opponents are disabled for all three.** Every worker
+uses `env.num_bots=0`, `env.random_opponent_percent=0` and the same absolute
+`selfplay.external_pool` path. The pool contains only frozen neural policies.
+The existing current pool and its 19-bot archive were imported with hash checks;
+the frozen weights are copied and immutable. All workers use the original game
+and policy profile, with no visible-threat filter. This matches the current
+baseline's strong training profile.
+
+Seven candidate checkpoints were evaluated against the same current eight-bot
+pool, with 512 complete games per opponent and balanced colors. The current
+learner was strongest: 96.704% average score, versus 86.975% for b0018 and
+16.5–24.7% for older experiment checkpoints. Both new learners initialize from
+that current best policy, SHA256
+`480a0c6f58fd06029f99afbda13f78ad4e6e7d146961c7513c595733dd54e3ca`.
+The baseline resumes that same saved policy. The reconstruction head starts
+fresh. Only weights are available in the existing checkpoint format, so all
+three begin fresh optimizers. On preemption, each worker resumes its own latest
+saved policy, including its own reconstruction head when applicable.
+
+Every 6,291,456 agent steps, a worker saves its policy and evaluates against the
+current shared pool from ordinary initial positions. Branching is never used
+during qualification. A promotion requires **at least 90% wins against every
+pool opponent**, first over 256 games/opponent, then over 1,024 new games per
+opponent with an independent seed. Colors are balanced and draws are not wins.
+
+The pool has the four newest frozen bots and four older bots. Older bots are
+randomly sampled, reserving a random older representative of any method missing
+from the newest four when one exists. Thus the pool keeps contributions from
+all three methods once those methods have qualified frozen bots. Unqualified
+models are not inserted just to fill a method quota. The newest opponent keeps
+the existing greater training share. Every frozen bot carries its method,
+lambda, source checkpoint and qualification-pool version.
+
+Independent learners may evaluate concurrently. A short file lock serializes
+the promotion commit. If another learner changes the shared pool during an
+evaluation, that obsolete qualification cannot promote a bot; the worker tries
+again against the newer pool at its next checkpoint. Atomic pool publication
+prevents partial manifests. All three workers read the same manifest at safe
+checkpoint boundaries, so a promotion becomes available to every worker within
+one checkpoint interval. Native frozen-policy reload resets affected episode
+and recurrent state; live snapshots expire at every PPO update.
+
+All three workers share the existing allocation **25859930 on node1804**:
+one L40S GPU, 32 GB RAM and eight CPUs. Each learner uses 2,048 agent slots,
+8,192-transition minibatches, one rollout buffer and two environment threads.
+CUDA graphs are disabled in this shared deployment. Checkpoints occur every
+48 rollouts, retaining the same 6,291,456-step interval. Throughput is
+shared; this deployment avoids requesting three additional GPUs. The three
+initially submitted separate GPU jobs were cancelled.
+
+A CPU-only resumer (one CPU and 512 MB, **no GPU**; current ID in `jobs.json`) maintains a
+standby step inside that same allocation. Group and worker locks prevent
+duplicate training. If the GPU allocation requeues, the resumer waits for it to
+run again and restores the learners from their latest individual checkpoints.
+The resumer itself requeues on its time-limit warning. Worker failures are
+isolated: the supervisor retries only the failed learner, preserving healthy
+learners' optimizer state. Two ordinary checkpoints
+per learner are retained; the shared frozen archive is retained in full. The old
+single-learner state keeps its STOP marker, preventing duplicate training.
+
+## Launch and monitor
+
+Run from `/orcd/home/002/jumeng/gravel-road/experiments/shared-training-league`.
+The three learners are already running on the existing GPU. Allocation and
+resumer IDs are in `logs/shared_league/jobs.json`.
+
+```bash
+cat logs/shared_league/jobs.json
+/orcd/home/002/jumeng/gravel-road/.venv/bin/python scripts/darkchess_shared_league.py status \
+  --state logs/shared_league
+squeue -u jumeng -o '%i %j %T %M %R'
+
+tail -f logs/shared_league/workers/reconstruction/reconstruction_000001.out
+/orcd/home/002/jumeng/gravel-road/.venv/bin/tensorboard \
+  --logdir logs/shared_league/tensorboard --host 127.0.0.1 --port 6006
+```
+
+TensorBoard separates all three methods, including PPO losses, board prediction
+loss/recall/occupancy metrics, branch starts/restores/divergence, color exposure,
+and per-opponent qualification win rates. Step offsets preserve continuous
+plots across process restarts. Pool versions are logged alongside evaluations.
+
+Use the current run filename shown in `workers/METHOD/active.json`; initial
+separate jobs stopped before saving and the packed run begins with `000002`.
+
+The new standalone visualization is `logs/shared_league/dashboard.html`, also
+mirrored to the Codex visualization directory as `shared-training.html`. It
+refreshes every 15 seconds and reads existing logs without running extra games.
+It shows live steps, learner throughput, promotion checks, shared pool membership,
+reconstruction metrics, branch statistics and Black exposure. Curves break when
+the evaluated pool version changes, avoiding comparisons across different opponents.
+
+To restart the group manually inside the allocation (only if it is stopped):
+
+```bash
+srun --jobid=25859930 --overlap --ntasks=1 --cpus-per-task=8 --mem=32G --gres=gpu:1 \
+  bash scripts/darkchess_shared_group.sh \
+  /orcd/home/002/jumeng/gravel-road/experiments/shared-training-league/logs/shared_league
+```
+
+Per-worker run locks prevent two processes from training the same worker state.
+To stop all three at saved checkpoints, create `logs/shared_league/STOP`; to stop one, create
+`logs/shared_league/workers/METHOD/STOP`. Removing a STOP marker and resubmitting
+resumes its own weights. The old single-learner STOP marker is independent. The
+optional per-worker sbatch script is available for future separate allocations;
+it is not used by the current packed deployment.
+
+Validation passed 18 focused CPU tests, including concurrent promotions,
+obsolete-pool rejection, archive immutability/auxiliary-head copies, missing
+method representation, and absence of uniform training opponents. Real CUDA
+smoke tests trained all three configurations for one full production-size
+rollout, executed their shared-pool evaluation callbacks, and verified their
+TensorBoard event streams. The restore path now uses an explicit bounded GPU
+copy kernel, and PPO checks CUDA completion errors immediately. Recurrent CUDA
+regressions passed with the new copy path: both memories, recorded policy
+probabilities/values, finite-difference gradients, version expiry and color
+checks. CUDA graph launch errors were observed in the initial packed deployment;
+the running configuration uses one buffer per learner and no CUDA graphs.

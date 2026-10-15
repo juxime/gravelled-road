@@ -1841,7 +1841,7 @@ void train_impl(PuffeRL* pufferl, RolloutBuf* src_arg) {
     }
     profile_end(hypers->profile);
 
-    cudaStreamSynchronize(train_stream);
+    assert(cudaStreamSynchronize(train_stream)==cudaSuccess&&"PPO CUDA execution failed");
 
     if (total_minibatches > 0) {
         unsigned long long h[NUM_TE];
