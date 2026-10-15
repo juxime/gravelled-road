@@ -14,6 +14,10 @@ import pretrain_darkchess_fresh_lc0 as fresh
 
 
 class FreshLc0Tests(unittest.TestCase):
+    def test_stockfish_teacher_uses_native_uci_without_lc0_arguments(self):
+        args=SimpleNamespace(engine=Path('/stockfish'),teacher='stockfish')
+        self.assertEqual(fresh.teacher_command(args),['/stockfish'])
+
     def test_gpu_teacher_uses_one_position_buffers_and_same_policy_mode(self):
         args=SimpleNamespace(engine=Path('/cpu/lc0'),network=Path('/net.pb.gz'))
         command=fresh.teacher_command(args)

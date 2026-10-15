@@ -77,3 +77,40 @@ training, validation and checkpoint time separately.
 The execution upgrade resumes the existing optimizer, data exclusion ledger,
 expert baseline, held-out games and elapsed six-hour budget. It does not restart
 the experiment or allocate another GPU. A pre-upgrade resume backup is retained.
+
+## Shallow Stockfish continuation
+
+`--teacher stockfish --teacher-depth 2 --teacher-nodes 128 --engine PATH`
+selects a persistent CPU Stockfish 8 UCI teacher. It runs at full skill (20),
+with one thread, a 1 MB hash table and no minimum thinking delay. This differs
+from the deliberately weakened engine opponent used for PPO sparring. The
+Lc0 backend remains available and is still the default for old commands.
+
+The Stockfish phase starts from the last Lc0 model and Adam state. It inherits
+the entire novelty ledger, expert reference, guard counters, global learning
+rate schedule and elapsed six-hour budget. Teacher-specific accuracy, rolling
+fresh accuracy and best-checkpoint selection begin a new phase: Stockfish
+agreement cannot be compared directly with Lc0 agreement. Sixteen new generated
+Stockfish validation games are excluded from training. The old Lc0 validation
+games are retained as an additional evaluation-only anchor through
+`--lc0-validation`. Expert games, labels, cadence and stopping thresholds are
+unchanged. The 80% goal now refers to agreement with the selected teacher.
+
+The same native fog inputs, carried recurrent state, one-pass batches and
+teacher CE + 0.1 * hidden-board CE are used. All teacher choices must also be
+legal under the native referee. Native terminals end data generation; standard
+chess terminals additionally end a trajectory where a standard engine cannot
+continue. This does not change the PPO game's rules.
+
+On 256 representative positions, Stockfish depth 2 / 128 nodes produced about
+2,517 labels/second, versus approximately 130 for CUDA Lc0. This is an engine
+component benchmark, not an end-to-end speed claim. The initial live Stockfish
+phase processed approximately 340 unique supervised positions/second including
+generation, optimization and unchanged expert checks; the previous Lc0 phase
+processed approximately 100. A 20-second GPU smoke test covered recurrent
+optimization, reconstruction, validation, native export and checkpointing.
+
+Stockfish comes from the official `sf_8` source release, archive SHA-256
+`e2b77d801d8837c22c2391b8cae08622c1434a2bb5947ddb08b081e1ad35c76c`.
+The source and GPLv3 license are retained alongside the local binary. Protocol
+and execution files record its binary hash and search settings.

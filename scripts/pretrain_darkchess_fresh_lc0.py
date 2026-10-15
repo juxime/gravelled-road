@@ -73,6 +73,8 @@ def expert_bad(reference, score, accuracy_drop=.02, ce_increase=.10):
 
 
 def teacher_command(args):
+    if getattr(args,'teacher','lc0')=='stockfish':
+        return [str(args.engine.resolve())]
     executable=getattr(args,'accelerated_engine',None) or args.engine
     backend=getattr(args,'teacher_backend','eigen')
     command=[str(executable.resolve()),'policyhead','--weights='+str(args.network.resolve()),
@@ -84,7 +86,7 @@ def teacher_command(args):
     return command
 
 
-def generate_game(native, engine, ledger, seed, index, split, max_plies=192):
+def generate_game(native, engine, ledger, seed, index, split, max_plies=192, limit=None):
     """Generate a complete prefix from reset; never train arbitrary FEN starts.
 
     Exploration changes the executed move, not the Lc0 target. Both perspectives
@@ -103,7 +105,7 @@ def generate_game(native, engine, ledger, seed, index, split, max_plies=192):
             if not valid:
                 break
             # Even duplicate burn-in positions must produce a coherent rollout.
-            prediction = engine.play(board, chess.engine.Limit(nodes=1), game=identity).move
+            prediction = engine.play(board, limit or chess.engine.Limit(nodes=1), game=identity).move
             queries += 1
             if prediction not in valid:
                 raise ValueError('Lc0 suggested a move incompatible with native rules')
@@ -176,11 +178,13 @@ def train(args):
     device=torch.device(args.device)
     if device.type=='cuda':torch.cuda.set_per_process_memory_fraction(.20)
     folder=args.folder.resolve();folder.mkdir(parents=True,exist_ok=True)
+    teacher=getattr(args,'teacher','lc0')
+    teacher_name='Stockfish 8 depth '+str(getattr(args,'teacher_depth',2)) if teacher=='stockfish' else 'Lc0'
     protocol=dict(source_weights=str(args.weights.resolve()),source_sha256=digest(args.weights),
         source_head_sha256=digest(Path(str(args.weights)+'.recon')),
         expert_manifest_sha256=digest(args.experts/'manifest.json'),
         previous_cache_sha256=digest(args.previous_cache),engine_sha256=digest(args.engine),
-        network_sha256=digest(args.network),teacher='Lc0 policyhead; one network evaluation; full history',
+        network_sha256=digest(args.network) if args.network else None,teacher='Lc0 policyhead; one network evaluation; full history',
         inputs='native fog observations only',human_weight=0,lc0_weight=1,
         lambda_reconstruction=args.reconstruction_lambda,learning_rate=args.learning_rate,
         final_learning_rate=args.final_learning_rate,max_seconds=args.seconds,seed=args.seed,
@@ -190,6 +194,9 @@ def train(args):
         expert_patience=args.expert_patience,target_accuracy=args.target_accuracy,
         replay='none; full-history duplicate contexts masked including reconstruction',
         exploration=dict(first_16_plies=.35,later=.15))
+    if teacher=='stockfish':
+        protocol.update(teacher='Stockfish; full-information shallow search; full history',lc0_weight=0,stockfish_weight=1,
+            teacher_depth=args.teacher_depth,teacher_nodes=args.teacher_nodes,teacher_skill=20)
     protocol_path=folder/'protocol.json'
     if protocol_path.exists() and json.loads(protocol_path.read_text())!=protocol:
         raise ValueError('Fresh-data pretraining protocol changed')
@@ -199,10 +206,14 @@ def train(args):
     environment=dict(os.environ,OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',MKL_NUM_THREADS='1')
     command=teacher_command(args)
     engine=chess.engine.SimpleEngine.popen_uci(command,env=environment,timeout=30)
+    teacher_limit=None
+    if teacher=='stockfish':
+        engine.configure({'Threads':1,'Hash':1,'Skill Level':20,'Minimum Thinking Time':0})
+        teacher_limit=chess.engine.Limit(depth=args.teacher_depth,nodes=args.teacher_nodes)
     # The semantic protocol and guard baseline stay fixed across an execution
     # upgrade. Record the actual backend/binary separately for reproducibility.
     execution=dict(at=time.time(),engine=command[0],engine_sha256=digest(Path(command[0])),
-        teacher_backend=getattr(args,'teacher_backend','eigen'),
+        teacher_backend='stockfish-cpu' if teacher=='stockfish' else getattr(args,'teacher_backend','eigen'),
         matmul_precision=getattr(args,'matmul_precision','highest'),
         evaluation_batch_size=getattr(args,'evaluation_batch_size',None) or args.batch_games*2)
     with (folder/'execution.jsonl').open('a') as stream:stream.write(json.dumps(execution)+'\n')
@@ -236,7 +247,9 @@ def train(args):
             reconstruction_lambda=args.reconstruction_lambda,train_teacher_ce=state['last_ce'],
             train_reconstruction_ce=state['last_aux'],expert_bad_checks=state['bad_checks'],
             teacher_backend=execution['teacher_backend'],matmul_precision=execution['matmul_precision'],
+            teacher_name=teacher_name,
             phase_seconds=state['phase_seconds'],
+            phase_elapsed_seconds=max(0,elapsed()-state.get('prior_elapsed_seconds',0)),
             statistics=dict(games_saved=state['games'],human_labels=0,teacher_labels=state['fresh_labels']))
         if validation is not None:payload['validation']=validation
         if expert is not None:payload['expert_validation']=expert
@@ -253,6 +266,9 @@ def train(args):
         (folder/'resume.tmp').replace(resume)
         state['phase_seconds']['checkpoint']+=time.monotonic()-start
     try:
+        lc0_anchor=None
+        if getattr(args,'lc0_validation',None):
+            lc0_anchor=torch.load(args.lc0_validation,weights_only=False)
         validation_path=folder/'validation.pt'
         if validation_path.exists():
             validation=torch.load(validation_path,weights_only=False)
@@ -260,7 +276,7 @@ def train(args):
             validation=[]
             progress('preparing_validation')
             for i in range(args.validation_games):
-                sequences,_=generate_game(native,engine,ledger,args.seed,i,'validation',args.max_plies)
+                sequences,_=generate_game(native,engine,ledger,args.seed,i,'validation',args.max_plies,teacher_limit)
                 validation.extend(sequences)
                 progress('preparing_validation')
             if not sum(int((s['teacher']!=IGNORE).sum()) for s in validation):
@@ -273,16 +289,20 @@ def train(args):
             start=time.monotonic()
             expert=score(model,experts,execution['evaluation_batch_size'],device)
             validation_score=score(model,validation,execution['evaluation_batch_size'],device)
+            anchor_score=score(model,lc0_anchor,execution['evaluation_batch_size'],device) if lc0_anchor else None
             state['phase_seconds']['validation']+=time.monotonic()-start
             bad=expert_bad(state['reference'],expert,args.expert_accuracy_drop,args.expert_ce_increase)
             state['bad_checks']=state['bad_checks']+1 if bad else 0
             if not bad and validation_score['teacher_ce']<state['best']-.001:
                 state['best']=validation_score['teacher_ce'];state['best_update']=state['updates']
                 model.save_native(folder/'best.bin')
-                atomic_json(folder/'best-validation.json',dict(lc0=validation_score,expert=expert,updates=state['updates']))
+                selection=dict(teacher=validation_score,teacher_name=teacher_name,expert=expert,updates=state['updates'])
+                if teacher=='lc0':selection['lc0']=validation_score
+                atomic_json(folder/'best-validation.json',selection)
             state['last_check_labels']=state['fresh_labels']
             save()
             row=progress(validation=validation_score,expert=expert)
+            if anchor_score is not None:row['lc0_anchor_validation']=anchor_score
             with (folder/'validation.jsonl').open('a') as stream:stream.write(json.dumps(row)+'\n')
             print(json.dumps(row),flush=True)
             rolling_n=sum(r['n'] for r in state['rolling'])
@@ -298,7 +318,7 @@ def train(args):
                 if elapsed()>=args.seconds:break
                 game_index=state['next_game'];state['next_game']+=1
                 start=time.monotonic()
-                rows,stats=generate_game(native,engine,ledger,args.seed,game_index,'train',args.max_plies)
+                rows,stats=generate_game(native,engine,ledger,args.seed,game_index,'train',args.max_plies,teacher_limit)
                 state['phase_seconds']['generation']+=time.monotonic()-start
                 sequences.extend(rows);state['games']+=1;state['teacher_queries']+=stats['queries']
                 state['fresh_labels']+=stats['fresh']
@@ -338,7 +358,8 @@ def train(args):
             fresh_teacher_labels=state['fresh_labels'],weights=str(selected),sha256=digest(selected),
             head_sha256=digest(Path(str(selected)+'.recon')),expert_reference=state['reference'],
             selected_validation=json.loads((folder/'best-validation.json').read_text()),
-            human_weight=0,lc0_weight=1,reconstruction_lambda=args.reconstruction_lambda,
+            human_weight=0,lc0_weight=int(teacher=='lc0'),stockfish_weight=int(teacher=='stockfish'),
+            teacher_name=teacher_name,reconstruction_lambda=args.reconstruction_lambda,
             target_accuracy=args.target_accuracy,target_reached=reason=='target_accuracy')
         atomic_json(folder/'result.json',result)
         progress(reason)
@@ -349,8 +370,12 @@ def train(args):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    for name in ('weights','experts','previous-cache','engine','network','folder'):
+    for name in ('weights','experts','previous-cache','engine','folder'):
         p.add_argument('--'+name,type=Path,required=True)
+    p.add_argument('--network',type=Path)
+    p.add_argument('--teacher',choices=('lc0','stockfish'),default='lc0')
+    p.add_argument('--teacher-depth',type=int,default=2);p.add_argument('--teacher-nodes',type=int,default=128)
+    p.add_argument('--lc0-validation',type=Path)
     p.add_argument('--device',default='cuda');p.add_argument('--seconds',type=int,default=21600)
     p.add_argument('--learning-rate',type=float,default=.0006);p.add_argument('--final-learning-rate',type=float,default=.0001)
     p.add_argument('--reconstruction-lambda',type=float,default=.1)
@@ -370,6 +395,8 @@ def main():
         p.error('Invalid accuracy target or reconstruction coefficient')
     if args.evaluation_batch_size is not None and args.evaluation_batch_size<1:
         p.error('Evaluation batch size must be positive')
+    if args.teacher=='lc0' and args.network is None:p.error('Lc0 requires --network')
+    if args.teacher_depth<1 or args.teacher_nodes<1:p.error('Teacher limits must be positive')
     train(args)
 
 
