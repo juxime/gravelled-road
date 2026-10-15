@@ -83,6 +83,14 @@ def publish(folder, state):
     for slot, bot in enumerate(league.training_slots([by_id[i] for i in state['pool']])):
         config[f'opponent.slot{slot}'] = {'weights': bot['weights'], 'bot_id': bot['id'],
                                           'method': bot.get('method', 'baseline')}
+    engine=state.get('engine_opponent',{})
+    if engine.get('cycle_enabled'):
+        foundation=engine.get('foundation')
+        if foundation:
+            bot=dict(weights=foundation['weights'],id=foundation['id'])
+        else:
+            bot=next(b for b in reversed(state['archive']) if b.get('slot',b.get('method'))=='baseline')
+        config['opponent.slot8']={'weights':bot['weights'],'bot_id':bot['id'],'method':'sparring_baseline'}
     path = folder / 'training_pool.ini'
     temporary = path.with_suffix('.tmp')
     with temporary.open('w') as stream:
@@ -288,7 +296,9 @@ def checkpoint(args):
         if (folder/'STOP').exists() or (worker_folder/'STOP').exists():
             worker['status'] = 'stopped';atomic_json(worker_path, worker)
             return 3
-        if worker.pop('restart_requested',None):
+        engine_restart=worker_folder/'RESTART_ENGINE'
+        if worker.pop('restart_requested',None) or engine_restart.exists():
+            engine_restart.unlink(missing_ok=True)
             worker['status'] = 'restarting';atomic_json(worker_path,worker)
             prune_checkpoints(folder,worker,args.weights)
             return 3
@@ -316,6 +326,11 @@ def checkpoint(args):
                 'evaluation_every_checkpoints':cadence,'pool_version':state['version']}),flush=True)
             return 0
         engine_curriculum.check(folder,worker,snapshot,args.weights)
+        if engine_restart.exists():
+            engine_restart.unlink()
+            worker['status']='restarting';atomic_json(worker_path,worker)
+            prune_checkpoints(folder,worker,args.weights)
+            return 3
         league.EVALUATOR = Path(state['evaluator'])
         opponents = [next(b for b in state['archive'] if b['id'] == ident) for ident in state['pool']]
         seed = (state['seed']+state['checks']*10007) % 2000000000

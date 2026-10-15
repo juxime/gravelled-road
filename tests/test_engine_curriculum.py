@@ -24,7 +24,7 @@ class EngineCurriculumTests(unittest.TestCase):
             curriculum_file=str(folder/'engine-curriculum.txt'),depth=1,nodes=64,skill=0)
         state=dict(seed=73,pool=['unchanged-neural-opponents'],version=10,engine_opponent=settings)
         (folder/'registry.json').write_text(json.dumps(state))
-        weights=folder/'policy.bin';weights.write_bytes(b'policy')
+        weights=folder/'policy.bin';weights.write_bytes(b'policy00')
         worker=dict(method='baseline',seed=73,checks=4,total_steps=100)
         return state,worker,weights
 
@@ -72,6 +72,46 @@ class EngineCurriculumTests(unittest.TestCase):
             state['engine_opponent']['move_probability']=1
             with patch.object(curriculum,'evaluate') as evaluate:
                 self.assertIsNone(curriculum.check(folder,worker,state,weights));evaluate.assert_not_called()
+
+    def test_sixty_percent_qualification_freezes_latest_baseline_and_restarts_at_ten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state,worker,weights=self.fixture(folder)
+            settings=state['engine_opponent']
+            settings.update(cycle_enabled=True,cycle=0,move_probability=.6,skill_increment=2)
+            (folder/'workers/baseline').mkdir(parents=True)
+            (folder/'workers/baseline/worker.json').write_text(json.dumps(dict(latest_weights=str(weights),total_steps=321)))
+            (folder/'registry.json').write_text(json.dumps(state))
+            with patch.object(curriculum,'evaluate',side_effect=[report(128,116),report(512,462)]),\
+                 patch('darkchess_shared_league.publish') as publish:
+                result=curriculum.check(folder,worker,state,weights)
+            self.assertEqual(result['status'],'cycle_restarted')
+            updated=json.loads((folder/'registry.json').read_text())
+            active=updated['engine_opponent']
+            self.assertEqual((active['cycle'],active['skill'],active['move_probability']),(1,2,.1))
+            self.assertEqual(active['foundation']['steps'],321)
+            self.assertEqual(Path(active['foundation']['weights']).read_bytes(),weights.read_bytes())
+            self.assertEqual(updated['pool'],state['pool'])
+            self.assertEqual((folder/'engine-curriculum.txt').read_text(),'1 0.10000000 0.10000000 2 1\n')
+            publish.assert_called_once()
+            self.assertTrue((folder/'workers/baseline/RESTART_ENGINE').exists())
+            # A stale concurrent confirmation cannot create another cycle.
+            with patch.object(curriculum,'evaluate',side_effect=[report(128,116),report(512,462)]),\
+                 patch('darkchess_shared_league.publish'):
+                self.assertEqual(curriculum.check(folder,worker,state,weights)['status'],'level_already_changed')
+
+    def test_cycle_caps_at_sixty_and_preserves_foundation_until_next_cycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state,worker,weights=self.fixture(folder)
+            state['engine_opponent'].update(cycle_enabled=True,cycle=1,move_probability=.55,skill=2,
+                foundation={'id':'old'})
+            (folder/'registry.json').write_text(json.dumps(state))
+            with patch.object(curriculum,'evaluate',side_effect=[report(128,116),report(512,462)]),\
+                 patch('darkchess_shared_league.publish'):
+                curriculum.check(folder,worker,state,weights)
+            active=json.loads((folder/'registry.json').read_text())['engine_opponent']
+            self.assertEqual(active['move_probability'],.6)
+            self.assertEqual(active['foundation'],{'id':'old'})
+            self.assertEqual(active['skill'],2)
 
     def test_evaluation_freezes_difficulty_even_if_training_has_hot_reload_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:

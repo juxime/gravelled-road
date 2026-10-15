@@ -153,7 +153,7 @@ class Collector:
                                    "confirmationGames": state["confirmation_games"],
                                    "reconstructionLambda": state["reconstruction_lambda"],
                                    "checkpointEvery": state["checkpoint_interval"] * state["total_agents"] * 64,
-                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','move_probability','depth','nodes','adaptive','level','threshold','increment') if k in state['engine_opponent']} if state.get('engine_opponent') else None})
+                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','move_probability','depth','nodes','adaptive','level','threshold','increment','cycle_enabled','cycle','cycle_ceiling','skill','fallback') if k in state['engine_opponent']} if state.get('engine_opponent') else None})
         return data
 
 

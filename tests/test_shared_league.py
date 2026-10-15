@@ -223,6 +223,28 @@ class SharedLeagueTests(unittest.TestCase):
         atomic_json(folder/'registry.json',state)
         return state
 
+    def test_sparring_foundation_is_extra_to_the_same_eight_neural_opponents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            state['engine_opponent']=dict(cycle_enabled=True,foundation=dict(id='baseline-cycle0001',weights='/frozen-baseline.bin'))
+            shared.publish(folder,state)
+            config=configparser.ConfigParser();config.read(folder/'training_pool.ini')
+            self.assertEqual(config['opponent.slot8']['weights'],'/frozen-baseline.bin')
+            self.assertEqual({config[f'opponent.slot{i}']['bot_id'] for i in range(8)},set(state['pool']))
+
+    def test_engine_layout_transition_resumes_at_the_latest_saved_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state,directory=self.checkpoint_fixture(folder)
+            weights=folder/'baseline_000001/latest.bin';weights.parent.mkdir();weights.write_bytes(b'policy')
+            (directory/'RESTART_ENGINE').write_text('new-layout')
+            with patch.object(shared.league,'evaluate') as evaluate:
+                self.assertEqual(shared.checkpoint(SimpleNamespace(state=directory,weights=weights,step=20)),3)
+            evaluate.assert_not_called()
+            worker=json.loads((directory/'worker.json').read_text())
+            self.assertEqual(worker['latest_weights'],str(weights.resolve()))
+            self.assertEqual(worker['status'],'restarting')
+            self.assertFalse((directory/'RESTART_ENGINE').exists())
+
     def reports(self,path,state):
         rows=[dict(name=name,wins=90,draws=0,losses=10,invalids=0,
                    white=[45,0,5],black=[45,0,5]) for name in state['pool']]
