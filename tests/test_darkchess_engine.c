@@ -20,5 +20,16 @@ int main(void) {
     // An unavailable engine is detectable and never becomes a random policy.
     setenv("DARKCHESS_ENGINE","/nonexistent/darkchess-engine",1);
     assert(dc_engine_action(&game.board)==-1);dc_engine_close();
+    char settings[]="/tmp/darkchess-engine-settings-XXXXXX";
+    int fd=mkstemp(settings);assert(fd>=0);FILE* file=fdopen(fd,"w");
+    fputs("0 0.1 0.2\n",file);fclose(file);
+    setenv("DARKCHESS_ENGINE_CURRICULUM_FILE",settings,1);
+    float share=.05f,advice=.1f;
+    assert(dc_engine_curriculum(&share,&advice)&&fabsf(share-.1f)<1e-6f&&fabsf(advice-.2f)<1e-6f);
+    file=fopen(settings,"w");fputs("1 0.1 0.3\n",file);fclose(file);
+    assert(dc_engine_curriculum(&share,&advice)&&fabsf(advice-.2f)<1e-6f);
+    struct timespec delay={1,50000000};nanosleep(&delay,NULL);
+    assert(dc_engine_curriculum(&share,&advice)&&fabsf(advice-.3f)<1e-6f);
+    unlink(settings);unsetenv("DARKCHESS_ENGINE_CURRICULUM_FILE");
     puts("engine protocol, native legality, immutable learner observation: OK");
 }

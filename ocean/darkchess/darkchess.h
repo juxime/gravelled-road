@@ -71,6 +71,8 @@ static void dc_write_observations(Env* env) {
 
 static void dc_new_episode(Env* env) {
     dc_reset(&env->game);
+    if(env->bot_policy==3)
+        dc_engine_curriculum(&env->random_opponent_percent,&env->engine_move_probability);
     // Alternate randomly by episode, including historical-opponent games.
     uint64_t color_draw=dc_random(&env->random_state);
     // Preserve the original RNG path exactly for the default 50/50 curriculum.
@@ -135,8 +137,7 @@ static int dc_bot_action(Env* env) {
         // UCI cannot express every native terminal or fog-rule move. Continue
         // through the native referee using the existing fog tactical fallback.
     }
-    // Bots have exactly the same fogged board as the policy. They do not search
-    // the full training state to detect hidden threats.
+    // The tactical fallback sees the same fogged board as the policy.
     DCBoard view_board = env->game.board;
     int color = view_board.turn;
     char view[65];

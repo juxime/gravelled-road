@@ -30,6 +30,8 @@ def main():
     environment=dict(os.environ,DARKCHESS_ENGINE=settings['engine'],
         DARKCHESS_ENGINE_NODES=str(settings['nodes']),DARKCHESS_ENGINE_DEPTH=str(settings['depth']),
         DARKCHESS_ENGINE_SKILL=str(settings['skill']))
+    if settings.get('curriculum_file'):
+        environment['DARKCHESS_ENGINE_CURRICULUM_FILE']=settings['curriculum_file']
     args+=['--env.random_opponent_percent='+str(settings['share']),'--env.bot_policy=3',
            '--env.engine_move_probability='+str(settings['move_probability'])]
     print(json.dumps(dict(event='fixed_engine_curriculum',opponent=settings['id'],

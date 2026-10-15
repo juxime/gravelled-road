@@ -16,7 +16,7 @@ int main(int argc,char** argv) {
         unsigned char mask[2][DC_ACTIONS]={};uint64_t rng=0;bool done=false;
     };
     std::vector<Lane> lanes(batch);
-    int outcomes[2][3]={};long plies=0;double calls=0,engine_seconds=0,errors=0,terminals=0;
+    int outcomes[2][3]={};long plies=0;double calls=0,engine_seconds=0,errors=0,terminals=0,invalids=0;
     auto began=std::chrono::steady_clock::now();
     for(int start=0;start<games;start+=batch) {
         const int count=games-start<batch?games-start:batch;policy.reset();
@@ -49,6 +49,7 @@ int main(int argc,char** argv) {
                 plies+=(long)l.env.log.episode_length;
                 calls+=l.env.log.engine_moves;engine_seconds+=l.env.log.engine_seconds;
                 errors+=l.env.log.engine_errors;terminals+=l.env.log.engine_terminals;
+                invalids+=l.env.log.invalids;
             }
         }
         assert(!remaining);
@@ -56,8 +57,8 @@ int main(int argc,char** argv) {
     double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
     printf("{\"games\":%d,\"bot_policy\":%d,\"wins\":%d,\"draws\":%d,\"losses\":%d,"
         "\"white\":[%d,%d,%d],\"black\":[%d,%d,%d],\"plies\":%ld,\"elapsed_seconds\":%.6f,"
-        "\"engine_calls\":%.0f,\"engine_seconds\":%.6f,\"engine_errors\":%.0f,\"engine_native_terminals\":%.0f}\n",
+        "\"engine_calls\":%.0f,\"engine_seconds\":%.6f,\"engine_errors\":%.0f,\"engine_native_terminals\":%.0f,\"invalids\":%.0f}\n",
         games,bot,outcomes[0][2]+outcomes[1][2],outcomes[0][1]+outcomes[1][1],outcomes[0][0]+outcomes[1][0],
-        outcomes[0][2],outcomes[0][1],outcomes[0][0],outcomes[1][2],outcomes[1][1],outcomes[1][0],plies,elapsed,calls,engine_seconds,errors,terminals);
+        outcomes[0][2],outcomes[0][1],outcomes[0][0],outcomes[1][2],outcomes[1][1],outcomes[1][0],plies,elapsed,calls,engine_seconds,errors,terminals,invalids);
     dc_engine_close();
 }

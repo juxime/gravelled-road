@@ -8,7 +8,7 @@ Engine replies are checked against native moves; an engine error or unsupported
 standard terminal falls back to the tactical bot and increments diagnostics.
 One UCI process is reused per environment thread. Linux/POSIX builds are needed.
 
-The live curriculum uses this opponent in 5% of episode starts. Stockfish advises
+The live curriculum uses this opponent in 10% of episode starts. Stockfish initially advises
 10% of its moves at skill 0, depth 1, at most 64 requested search nodes; the other
 moves use the tactical bot. There is no uniform-random opponent. The eight neural
 opponents keep their existing relative sampling weights. Promotion remains 90%
@@ -20,7 +20,25 @@ registry's `engine_opponent` object, verifies their SHA-256 values and passes
 all existing training arguments through. Its only overrides select the scripted
 opponent, its episode share and its advice probability. A worker can adopt this
 wrapper at a saved checkpoint, preserving model, reconstruction head, PPO step
-history and exploration schedule. The third learner adopts it after pretraining.
+history and exploration schedule. Native PPO starts its optimizer afresh on
+these infrastructure restarts. The third learner adopts it after pretraining.
+
+The shared engine curriculum is separate from neural promotions. At the existing
+neural evaluation cadence, each PPO learner plays 128 paired-color probe games.
+At least 90% wins triggers 512 independent confirmation games; at least 90%
+wins there qualifies the learner. Draws do not count as wins. Incomplete,
+unbalanced, invalid-action or engine-error results cannot qualify. Any learner
+can advance the shared opponent's Stockfish advice probability by ten percentage
+points: 10%, 20%, ..., 100%. Search depth, node budget and skill stay fixed.
+Concurrent successes against the same level advance it once. The 10% episode
+share stays fixed, and the neural pool and its promotion gate are unchanged.
+
+The controller atomically publishes a tiny settings file; each environment thread
+checks it at most once per second. Each game adopts its difficulty and sampling
+share on reset, never in the middle of a game. Difficulty increases do not
+restart trainers, reset recurrent memory, or discard optimizer state. Optional
+engine evaluation failures are recorded without stopping PPO. Reports and
+curriculum history survive restarts. At full advice frequency, advancement stops.
 
 The native metrics include learner win rate against this opponent, the actual
 engine episode fraction, milliseconds per UCI move, protocol errors and native

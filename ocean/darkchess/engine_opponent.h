@@ -29,6 +29,31 @@ static double dc_engine_clock(void) {
     return ts.tv_sec+ts.tv_nsec*1e-9;
 }
 
+// Reload once per second per environment thread, then apply only on new games.
+// The shared controller atomically replaces this tiny, non-secret settings file.
+static int dc_engine_curriculum(float* share,float* advice) {
+    static __thread double checked=-2;
+    static __thread int valid=0;
+    static __thread float cached_share=0,cached_advice=0;
+    const char* path=getenv("DARKCHESS_ENGINE_CURRICULUM_FILE");
+    if(!path||!*path)return 0;
+    double now=dc_engine_clock();
+    if(now-checked>=1) {
+        checked=now;FILE* file=fopen(path,"r");
+        if(file) {
+            int level;float next_share,next_advice;
+            if(fscanf(file,"%d %f %f",&level,&next_share,&next_advice)==3&&level>=0
+                    &&isfinite(next_share)&&next_share>=0&&next_share<=.2f
+                    &&isfinite(next_advice)&&next_advice>=0&&next_advice<=1) {
+                cached_share=next_share;cached_advice=next_advice;valid=1;
+            }
+            fclose(file);
+        }
+    }
+    if(valid){*share=cached_share;*advice=cached_advice;}
+    return valid;
+}
+
 static void dc_engine_close(void) {
     DCUCI* c=&dc_uci_client;
     if(c->fd>=0)close(c->fd);
@@ -162,6 +187,7 @@ static int dc_engine_action(const DCBoard* board) {
 }
 #else
 static double dc_engine_clock(void){return 0;}
+static int dc_engine_curriculum(float* share,float* advice){(void)share;(void)advice;return 0;}
 static void dc_engine_close(void){}
 static int dc_engine_action(const DCBoard* board){(void)board;return -1;}
 #endif
