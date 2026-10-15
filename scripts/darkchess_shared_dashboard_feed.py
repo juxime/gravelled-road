@@ -63,12 +63,25 @@ class Collector:
             worker = data["workers"][method]
             raw=json.loads((directory/'worker.json').read_text())
             plan=raw.get('pretraining')
+            if plan:
+                worker['pretrainingSource']='fresh_lc0' if plan.get('human_weight')==0 and plan.get('lc0_weight')==1 else 'mixed_expert_lc0'
             if plan and plan.get('status')!='complete':
                 preparing=worker['status']=='preparing_pretraining_data'
                 progress_path=Path(plan['dataset_manifest']).parent/'progress.json' if preparing else Path(plan['progress'])
                 progress=json.loads(progress_path.read_text()) if progress_path.is_file() else {}
                 manifest_path=Path(plan['dataset_manifest'])
                 label_stats=progress if preparing else (json.loads(manifest_path.read_text()).get('statistics',{}) if manifest_path.is_file() else {})
+                if not preparing and progress.get('statistics'):
+                    label_stats=progress['statistics']
+                check=progress
+                checks_path=Path(plan['progress']).parent/'validation.jsonl'
+                if checks_path.exists():
+                    with checks_path.open('rb') as stream:
+                        stream.seek(max(0,checks_path.stat().st_size-32768))
+                        lines=stream.read().splitlines()
+                    for line in reversed(lines):
+                        try:check=json.loads(line);break
+                        except (ValueError,UnicodeError):continue
                 modified=progress_path.stat().st_mtime if progress_path.is_file() else None
                 worker.update(variant='pretrained_reconstruction',algorithm='reconstruction',
                     displayName='Pretrained reconstruction',metrics={},history=[],last=None,
@@ -77,6 +90,12 @@ class Collector:
                         'gamesTotal':label_stats.get('selected_games',0),
                         'humanLabels':label_stats.get('human_labels',0),'teacherLabels':label_stats.get('teacher_labels',0),
                         'updates':progress.get('updates',0),'bestValidationCE':progress.get('best_validation_ce'),
+                        'mode':worker['pretrainingSource'],
+                        'expertAccuracy':check.get('expert_validation',{}).get('human_accuracy'),
+                        'expertReferenceAccuracy':progress.get('expert_reference',{}).get('human_accuracy'),
+                        'lc0Accuracy':check.get('validation',{}).get('teacher_accuracy'),
+                        'freshAccuracy':progress.get('fresh_pretraining_accuracy'),
+                        'expertBadChecks':progress.get('expert_bad_checks',0),
                         'maximumHours':plan.get('maximum_gpu_seconds',21600)/3600})
             active_path = directory / "active.json"
             active = json.loads(active_path.read_text()) if active_path.exists() else {}
