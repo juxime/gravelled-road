@@ -14,6 +14,7 @@ from pathlib import Path
 import socket
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -118,6 +119,15 @@ def request_site(site, token, route, payload=None):
         return response.read()
 
 
+def error_info(error):
+    # A numeric response code is useful for diagnosis without exposing request
+    # headers, credentials, URLs, or potentially sensitive response bodies.
+    result = {"error": type(error).__name__}
+    if isinstance(error, urllib.error.HTTPError):
+        result["httpStatus"] = error.code
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
@@ -155,7 +165,7 @@ def main():
                               "workers": {name: result.get("workers", {}).get(name, {}).get("status") for name in METHODS}}))
             return 0
         except Exception as error:
-            print(json.dumps({"status": "failed", "error": type(error).__name__}), flush=True)
+            print(json.dumps({"status": "failed", **error_info(error)}), flush=True)
             return 1
     # Lock before forking so the caller can tell if a publisher already exists.
     with (collector.folder / "shared-dashboard-publisher.lock").open("a") as lock:
@@ -185,9 +195,9 @@ def main():
                 if args.once:
                     return 0
             except Exception as error:
-                # Exception details may contain request metadata; publish only its type.
+                # Exception details may contain request metadata; keep the safe fields.
                 print(json.dumps({"at": timestamp(), "status": "retrying" if not args.once else "failed",
-                                  "error": type(error).__name__}), flush=True)
+                                  **error_info(error)}), flush=True)
                 if args.once:
                     return 1
             time.sleep(args.interval)
