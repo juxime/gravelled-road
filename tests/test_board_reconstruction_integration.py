@@ -83,6 +83,21 @@ class ReconstructionIntegrationTests(unittest.TestCase):
         self.assertGreater(float(metrics["metrics"]["aux/hidden_enemy_pieces"]), 0)
         self.assertEqual(weights.read_bytes(), original)
 
+    def test_live_branching_keeps_auxiliary_sequence_training(self):
+        _, metrics, _ = self.train("branches", True, 0.1, **{
+            "env.num_agents": 2, "env.num_bots": 0, "env.visible_king_safety": 1,
+            "train.horizon": 64, "train.total_timesteps": 16384,
+            "branching.enabled": 1, "branching.verify_clones": 1,
+            "branching.capture_probability": 1, "branching.capacity_per_stage": 64,
+            "branching.restore_capacity": 256,
+            "branching.middle_min_ply": 2, "branching.middle_max_pieces": 32,
+            "branching.end_min_ply": 6, "branching.end_max_pieces": 32,
+            "branching.min_remaining_plies": 1})
+        self.assertGreater(float(metrics["metrics"]["branch/consumed"]), 0)
+        self.assertGreater(float(metrics["metrics"]["branch/verified_restores"]), 0)
+        self.assertGreater(float(metrics["metrics"]["aux/hidden_squares"]), 0)
+        self.assertTrue(math.isfinite(float(metrics["metrics"]["aux/board_reconstruction_loss"])))
+
 
 if __name__ == "__main__":
     unittest.main()

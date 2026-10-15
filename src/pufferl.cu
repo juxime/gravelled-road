@@ -37,6 +37,7 @@
 
 // Project
 #include "ini.h"
+#include "metrics_jsonl.h"
 #include "train_layout.h"
 #include "entropy_schedule.h"
 #include "sweep_resume.h"
@@ -330,6 +331,7 @@ typedef struct {
     bool teacher_enabled;
     float teacher_coef0, teacher_alpha;
     bool reconstruction_enabled;
+    bool branching_enabled;
     float reconstruction_lambda;
     int reconstruction_load; // 0 auto, 1 fresh, 2 required
     float min_ent_coef_ratio;
@@ -378,6 +380,7 @@ struct RolloutBuf {
     Prec action_mask;   // (horizon, agents, mask_size)
     Prec teacher_probs; // optional frozen-teacher targets, same layout as mask
     Byte auxiliary_targets; // privileged training labels; NEVER network inputs
+    Int state_restores; // detached live-branch RNN seeds; -1 for ordinary steps
 };
 
 // Buffers are initialized as raw structs with only shape information.
@@ -385,7 +388,7 @@ struct RolloutBuf {
 // Memory is only allocated after all buffers are registered.
 void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
         int T, int B, int input_size, int num_atns, int mask_size, bool teacher = false,
-        int auxiliary_size = 0) {
+        int auxiliary_size = 0, bool branching = false) {
     memset(bufs, 0, sizeof(*bufs));
     bufs->observations = {.shape = {T, B, input_size}};
     bufs->actions      = {.shape = {T, B, num_atns}};
@@ -409,6 +412,10 @@ void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
     if (auxiliary_size) {
         bufs->auxiliary_targets = {.shape = {T, B, auxiliary_size}};
         alloc_register(alloc, &bufs->auxiliary_targets);
+    }
+    if(branching) {
+        bufs->state_restores={.shape={T,B}};
+        alloc_register(alloc,&bufs->state_restores);
     }
 }
 
@@ -445,6 +452,10 @@ RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
     view.action_mask  = puf_time_view(base->action_mask,  start_t, T);
     if (base->teacher_probs.data)
         view.teacher_probs = puf_time_view(base->teacher_probs, start_t, T);
+    if(base->state_restores.data) {
+        long B=base->state_restores.shape[1];
+        view.state_restores={.data=base->state_restores.data+start_t*B,.shape={T,B}};
+    }
     if (base->auxiliary_targets.data) {
         long B = base->auxiliary_targets.shape[1], C = base->auxiliary_targets.shape[2];
         view.auxiliary_targets = {.data = base->auxiliary_targets.data + start_t * B * C,
@@ -489,6 +500,7 @@ struct EnvBuf {
     Float terminals;  // (total_agents,)
     Byte action_mask; // (total_agents, mask_size); always allocated
     Byte auxiliary_targets; // optional, kept separate from obs and forward inputs
+    Float recurrent_terminals; // episode boundaries stay unchanged in PPO
 };
 
 // Owned runnable policy instance. policies[0] is trainable; policies[i>0] are
@@ -505,6 +517,7 @@ typedef struct {
     Prec param;
     Float master_weights;
     long policy_elems; // exported policy prefix; optional train-only head follows
+    uint64_t load_generation;
     Prec* buffer_states;    // [num_buffers]
     Activations* buf_acts;  // [num_buffers]
 } Policy;
@@ -562,6 +575,7 @@ typedef struct {
     int skip_rollout_time;
 } Profile;
 
+struct DCBranching;
 typedef struct PuffeRL {
     Policy* policies;        // [num_policies]; policies[0] trainable, rest frozen
     int num_policies;
@@ -569,6 +583,7 @@ typedef struct PuffeRL {
     uint64_t teacher_initial_hash;
 #ifdef PUFFER_DARKCHESS
     BoardReconstruction reconstruction;
+    DCBranching* branching;
 #endif
     long optimizer_updates;
     Weights actor_weights; // async rollout snapshot of policies[0]; unused when async=0
@@ -614,6 +629,10 @@ typedef struct PuffeRL {
     curandStatePhilox4_32_10_t** rng_states;  // per-buffer persistent RNG states [num_buffers]
     char env_name[64];  // For policy arch rebuild at create.
 } PuffeRL;
+
+#ifdef PUFFER_DARKCHESS
+#include "darkchess_branching.cu"
+#endif
 
 // Infer path: sample + forward, then vec workers.
 static void profile_begin(const char* tag, bool enable) {
@@ -857,6 +876,10 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
             env->auxiliary_targets.data + (long)start * DC_RECON_SQUARES,
             (long)block_size * DC_RECON_SQUARES, cudaMemcpyDeviceToDevice, stream);
     }
+    if(pufferl->branching) {
+        cudaMemcpyAsync(rollouts.state_restores.data+(long)t*hypers->total_agents+start,
+            pufferl->branching->step_ids+start,block_size*sizeof(int),cudaMemcpyDeviceToDevice,stream);
+    }
 #endif
     // Env obs -> rollout: D2D if same type, else cast (float/uchar → precision_t).
     if (sizeof(obs_t) == sizeof(precision_t)) {
@@ -908,7 +931,7 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
         // Per-policy state is compact (n agents); local index 0..n-1.
         int state_n = (int)st->shape[0] * n * (int)st->shape[2];
         zero_term_state<<<grid_size(state_n), BLOCK_SIZE, 0, stream>>>(
-            *st, env->terminals, 0, sub, n);
+            *st, hypers->branching_enabled?env->recurrent_terminals:env->terminals, 0, sub, n);
 
         // Carry path: snapshot trainable policy state into per-slot initial_states.
         if (!pol->frozen && t == 0 && rollouts.initial_states.data != NULL) {
@@ -1172,6 +1195,9 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
                 }
                 int phys = cursors[policy]++;
                 Agent* a = &eptr->agents[s];
+                // puf_init supplies a desired opponent policy. The physical
+                // layout may assign both players to the learner instead.
+                a->policy = policy;
                 a->observations = vec->observations + (size_t)phys * OBS_SIZE;
                 a->actions = vec->actions + (size_t)phys * NUM_ATNS;
                 a->rewards = vec->rewards + phys;
@@ -1264,8 +1290,17 @@ static void* vec_thread_main(void* arg) {
         }
         int h2d_pending = 0;
         for (int t = 0; t < horizon; t++) {
+#ifdef PUFFER_DARKCHESS
+            if(pufferl->branching) {
+                dc_branch_prepare(pufferl,buf,t,stream);
+                cpu_upload(pufferl,agent_start,apb,stream);
+            }
+#endif
             cudaEventRecord(ev[MODEL_START], stream);
             pufferl_forward(pufferl, buf, t, stream);
+#ifdef PUFFER_DARKCHESS
+            if(pufferl->branching) dc_branch_measure(pufferl,buf,stream);
+#endif
             cudaEventRecord(ev[MODEL_END], stream);
             cudaMemcpyAsync(
                 &vec->actions[agent_start * NUM_ATNS],
@@ -1274,6 +1309,9 @@ static void* vec_thread_main(void* arg) {
                 cudaMemcpyDeviceToHost, stream);
             cudaEventRecord(ev[COPY_END], stream);
             cudaStreamSynchronize(stream);
+#ifdef PUFFER_DARKCHESS
+            if(pufferl->branching) dc_branch_publish(pufferl,buf,t);
+#endif
             cudaEventElapsedTime(&ms, ev[MODEL_START], ev[MODEL_END]);
             my_accum[PROF_MODEL] += ms;
             cudaEventElapsedTime(&ms, ev[MODEL_END], ev[COPY_END]);
@@ -1290,13 +1328,18 @@ static void* vec_thread_main(void* arg) {
             for (int i = env_start; i < env_start + env_count; i++) {
                 puf_step(&envs[i]);
             }
+#ifdef PUFFER_DARKCHESS
+            if(pufferl->branching) dc_branch_after_step(pufferl,buf);
+#endif
             clock_gettime(CLOCK_MONOTONIC, &t1);
             my_accum[PROF_ENV] += (t1.tv_sec - t0.tv_sec) * 1000.0f
                 + (t1.tv_nsec - t0.tv_nsec) / 1e6f;
-            cudaEventRecord(ev[H2D_START], stream);
-            cpu_upload(pufferl, agent_start, apb, stream);
-            cudaEventRecord(ev[H2D_END], stream);
-            h2d_pending = 1;
+            if(!pufferl->hypers.branching_enabled) {
+                cudaEventRecord(ev[H2D_START], stream);
+                cpu_upload(pufferl, agent_start, apb, stream);
+                cudaEventRecord(ev[H2D_END], stream);
+                h2d_pending = 1;
+            }
         }
         cudaStreamSynchronize(stream);
         if (h2d_pending) {
@@ -1310,6 +1353,13 @@ static void* vec_thread_main(void* arg) {
 // Fresh episodes + zero RNN carry. Workers sit in BUF_WAITING between rollouts.
 static void env_restart(PuffeRL* p) {
     VecEnv* vec = p->vec;
+#ifdef PUFFER_DARKCHESS
+    if(p->branching) {
+        std::lock_guard<std::mutex> lock(p->branching->mutex);
+        // A pool change starts new root games as well as resetting both RNNs.
+        for(auto& environment:p->branching->environments) environment=DCBranchEnv();
+    }
+#endif
     if (PUF_BACKEND == PUF_GPU) {
         puf_reset(vec->envs);
     } else {
@@ -1611,6 +1661,9 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
     if (hypers->reconstruction_enabled)
         reconstruction_transpose<<<grid_size((int64_t)T * B * DC_RECON_SQUARES), 256, 0, stream>>>(
             rollouts->auxiliary_targets.data, src.auxiliary_targets.data, T, B);
+    if(pufferl->branching)
+        dc_branch_transpose<<<grid_size((long)T*B),256,0,stream>>>(
+            rollouts->state_restores.data,src.state_restores.data,T,B);
 #endif
     assert(cudaGetLastError() == cudaSuccess && "Rollout transpose launch failed");
 
@@ -1653,6 +1706,13 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         if (hypers->teacher_enabled)
             graph.mb_teacher_probs = slice_rows(rollouts->teacher_probs, dest_off, Nmb);
         graph.mb_state = pufferl->train_state;
+#ifdef PUFFER_DARKCHESS
+        if(pufferl->branching) {
+            MinGRUActivations* recurrent=(MinGRUActivations*)pufferl->train_activs.network;
+            recurrent->restore_ids=rollouts->state_restores.data+(long)dest_off*T;
+            recurrent->restore_states=pufferl->branching->restore_states;
+        }
+#endif
         DecoderWeights* dw_train = (DecoderWeights*)primary->weights.decoder;
         Prec p_logstd = {};
         if (dw_train->continuous) {
@@ -1962,6 +2022,7 @@ void pufferl_load_policy(PuffeRL* pufferl, int i, const char* path) {
     }
 #endif
     cudaDeviceSynchronize();
+    pol->load_generation++;
 }
 
 // fp32 master weights: alias param buffer in float mode; separate fp32 copy in bf16.
@@ -2016,6 +2077,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .teacher_coef0 = puf_ini_get(ini, "train", "teacher_coef0"),
         .teacher_alpha = puf_ini_get(ini, "train", "teacher_alpha"),
         .reconstruction_enabled = puf_ini_get(ini, "auxiliary", "board_reconstruction") != 0,
+        .branching_enabled = puf_ini_get(ini,"branching","enabled")!=0,
         .reconstruction_lambda = puf_ini_get(ini, "train", "reconstruction_lambda"),
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
@@ -2100,7 +2162,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     assert(isfinite(hypers.reconstruction_lambda) && hypers.reconstruction_lambda >= 0);
 #ifndef PUFFER_DARKCHESS
     assert(!hypers.reconstruction_enabled && "Board reconstruction requires Darkchess");
+    assert(!hypers.branching_enabled&&"Live branching requires Darkchess");
 #endif
+    assert(!hypers.branching_enabled||(!hypers.async&&!hypers.reset_every_horizon&&!hypers.teacher_enabled));
     assert(!hypers.teacher_enabled || (!is_continuous && NUM_ATNS == 1
         && isfinite(hypers.teacher_coef0) && hypers.teacher_coef0 >= 0
         && isfinite(hypers.teacher_alpha) && hypers.teacher_alpha >= 0));
@@ -2248,7 +2312,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     int auxiliary_size = hypers.reconstruction_enabled ? 64 : 0;
     register_rollout_buffers(&pufferl->rollouts,
         acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n, hypers.teacher_enabled,
-        auxiliary_size);
+        auxiliary_size,hypers.branching_enabled);
     // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
     if (!hypers.reset_every_horizon) {
         pufferl->rollouts.initial_states = {
@@ -2258,7 +2322,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
     register_rollout_buffers(&pufferl->train_rollouts,
         acts, total_agents, horizon, input_size, num_action_heads, act_n, hypers.teacher_enabled,
-        auxiliary_size);
+        auxiliary_size,hypers.branching_enabled);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, is_continuous);
     pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
@@ -2372,6 +2436,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         }
     }
 
+#ifdef PUFFER_DARKCHESS
+    if(hypers.branching_enabled) pufferl->branching=dc_branch_create(pufferl,ini);
+#endif
     env_start(pufferl);
 
     if (hypers.profile) {
@@ -2753,6 +2820,9 @@ static void log_history_bin_mean(PufLogHistory* h, const char* key,
 }
 
 double rollout_start(PuffeRL* p, int slot) {
+#ifdef PUFFER_DARKCHESS
+    if(p->branching) dc_branch_begin(p);
+#endif
 #ifdef PUFFER_NETHACK
     nethack_policy_on_rollout(p->global_step, p->hypers.total_timesteps);
 #endif
@@ -3484,6 +3554,7 @@ EvalResult run_eval(Ini* ini, TrainContext* ctx, int mode, int verbose,
 }
 
 TrainResult run_train(Ini* ini, TrainContext* ctx) {
+    FILE* metrics_stream=ctx->artifact_owner?puf_metrics_open(ini):NULL;
     int use_selfplay = puf_ini_get(ini, "selfplay", "enabled");
     const char* external_pool = puf_ini_get_str(ini, "selfplay", "external_pool");
     int use_external_pool = use_selfplay && external_pool && strcmp(external_pool, "None");
@@ -3742,6 +3813,10 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         cudaMemset(pufferl->losses, 0, NUM_LOSSES * sizeof(float));
 
         log_util(pufferl, &new_log);
+        dict_set(&new_log,"games/per_second",dict_get(&new_log,"env/n")/fmax(dt,1e-9));
+#ifdef PUFFER_DARKCHESS
+        if(pufferl->branching) dc_branch_log(pufferl,&new_log);
+#endif
 
         float train_total = 0;
         for (int i = 0; i < NUM_PROF; i++) {
@@ -3766,6 +3841,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         if (ctx->artifact_owner) {
             puf_dashboard_print(ini, pufferl, &new_log, (int)pufferl->epoch);
         }
+        puf_metrics_write(metrics_stream,&new_log);
         result.cost = dict_get(&new_log, "uptime");
         result.steps = dict_get(&new_log, "agent_steps");
         if (episodes || !last_log.size) {
@@ -3846,6 +3922,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     // Close every rank before rank-0 eval. Eval on the live DP trainer leaves
     // child vec workers in BUF_RUNNING/BUF_WAITING while rank 0 waitpid()s
     // (and previously poisoned rank-0 CUDA graphs if children exited early).
+    if(metrics_stream) fclose(metrics_stream);
     close_pufferl(pufferl);
     if (ctx->artifact_owner && !paragon_eval && !league_eval && !bot_ladder && !pool_eval && eval_episodes > 0
             && eval_ckpt[0]) {

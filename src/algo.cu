@@ -231,6 +231,9 @@ struct PrefixScan {
     precision_t* state_ptr = NULL;
     precision_t* input_ptr = NULL;  // (B, T, H) pre-projection input (highway)
     precision_t* terminals_ptr = NULL;  // (B, T), reset before step t if terminal[t]
+    const int* restore_ids = NULL; // optional (B,T); -1 means ordinary carry/reset
+    const precision_t* restore_states = NULL; // immutable, detached rollout seeds
+    int restore_stride = 0, restore_layer_offset = 0;
     int B = 0, T = 0, H = 0;
     Prec scan_h;  // (B, T, H), recurrent input to each step
     Prec out, next_state;
@@ -280,6 +283,8 @@ __global__ void mingru_scan_forward(PrefixScan scan) {
         if (terminals != NULL && to_float(terminals[b * T_seq + t]) != 0.0f) {
             h_t = 0.0f;
         }
+        int restore=scan.restore_ids?scan.restore_ids[b*T_seq+t]:-1;
+        if(restore>=0) h_t=to_float(scan.restore_states[(long)restore*scan.restore_stride+scan.restore_layer_offset+h]);
         scan_h[h_base + t * H] = from_float(h_t);
 
         float hidden_val = to_float(__ldg(&combined_h_base[t_offset]));
@@ -391,6 +396,7 @@ __global__ void mingru_scan_backward(PrefixScan scan,
                 to_float(terminals[b * T_seq + t0]) != 0.0f) {
             dh = 0.0f;
         }
+        if(scan.restore_ids&&scan.restore_ids[b*T_seq+t0]>=0) dh=0.0f;
     }
 
     grad_state[state_idx] = from_float(dh);
@@ -440,6 +446,8 @@ __global__ void mingru_scan_forward_row(PrefixScan scan) {
                     h_t = 0.0f;
                 }
                 int tt = c * MINGRU_TILE + i;
+                int restore=scan.restore_ids?scan.restore_ids[b*T_seq+tt]:-1;
+                if(restore>=0) h_t=to_float(scan.restore_states[(long)restore*scan.restore_stride+scan.restore_layer_offset+h]);
                 scan.scan_h.data[bHT + tt * H + h] = from_float(h_t);
                 h_t = lerp(h_t, sm_ht[i][hx], sm_z[i][hx]);
                 float sv = sm_s[i][hx];
@@ -489,6 +497,7 @@ __global__ void mingru_scan_backward_row(PrefixScan scan,
             s = sigmoid(proj);
             term = scan.terminals_ptr != NULL &&
                 to_float(scan.terminals_ptr[b * T_seq + t]) != 0.0f;
+            if(scan.restore_ids&&scan.restore_ids[b*T_seq+t]>=0) term=1;
         }
         sm_z[t_local][hx] = z;
         sm_ht[t_local][hx] = h_tilde;
@@ -712,6 +721,8 @@ struct MinGRUActivations {
     Prec* wgrad_scratch;  // (3*T, T)[num_layers]
     Prec grad_input_buf;  // (B*TT, T)
     Prec grad_next_state; // (B, 1, T)
+    const int* restore_ids;
+    const precision_t* restore_states;
 };
 
 struct MinGRUWeights {
@@ -842,6 +853,10 @@ Prec mingru_forward_train(void* w, Prec x, Prec state, Prec terminals,
         scan.state_ptr = state_i.data;
         scan.input_ptr = a->saved_inputs[i].data;
         scan.terminals_ptr = terminals.data;
+        scan.restore_ids=a->restore_ids;
+        scan.restore_states=a->restore_states;
+        scan.restore_stride=m->num_layers*m->hidden;
+        scan.restore_layer_offset=i*m->hidden;
         if (scan.T >= 256 && scan.B * scan.H <= 32768
                 || scan.T >= 128 && scan.H <= 32) {
             dim3 block(MINGRU_TILE, MINGRU_TILE);

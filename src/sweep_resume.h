@@ -40,6 +40,37 @@ static int sweep_history_read(Ini* old, Ini* current, SweepParam* params,
     int use_teacher = teacher && teacher->value != 0;
     int used_teacher = old_teacher && old_teacher->value != 0;
     if (use_teacher != used_teacher) return -1;
+    // Old ordinary PPO histories have implicit defaults for these optional
+    // features. Never import their scores into a branching or guarded profile.
+    const char* optional[][2] = {{"branching", "enabled"},
+        {"env", "visible_king_safety"}, {"env", "learner_black_percent"}};
+    const double defaults[] = {0, 0, 0.5};
+    for (size_t i = 0; i < sizeof(defaults)/sizeof(defaults[0]); i++) {
+        int tuned = 0;
+        for (int k = 0; k < count; k++) tuned |= !strcmp(params[k].section, optional[i][0])
+            && !strcmp(params[k].key, optional[i][1]);
+        DictItem* a = sweep_find(old, optional[i][0], optional[i][1]);
+        DictItem* b = sweep_find(current, optional[i][0], optional[i][1]);
+        if (!tuned && (a ? a->value : defaults[i]) != (b ? b->value : defaults[i])) return -1;
+    }
+    DictItem* branching = sweep_find(current, "branching", "enabled");
+    if (branching && branching->value != 0) {
+        for (int section = 0; section < current->num_sections; section++) {
+            Dict* fields = &current->sections[section];
+            if (strcmp(fields->name, "branching")) continue;
+            for (int field = 0; field < fields->size; field++) {
+                DictItem* b = &fields->items[field];
+                int tuned = 0;
+                for (int k = 0; k < count; k++) tuned |= !strcmp(params[k].section, "branching")
+                    && !strcmp(params[k].key, b->key);
+                if (tuned) continue;
+                DictItem* a = sweep_find(old, "branching", b->key);
+                if (!a) return -1;
+                if ((a->str || b->str) && (!a->str || !b->str || strcmp(a->str,b->str))) return -1;
+                if (!a->str && !b->str && a->value != b->value) return -1;
+            }
+        }
+    }
     DictItem* reconstruction = sweep_find(current, "auxiliary", "board_reconstruction");
     DictItem* old_reconstruction = sweep_find(old, "auxiliary", "board_reconstruction");
     int use_reconstruction = reconstruction && reconstruction->value != 0;

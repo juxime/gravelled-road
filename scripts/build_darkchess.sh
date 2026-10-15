@@ -54,4 +54,6 @@ link_flags=(-L"$nccl_lib" -l:libnccl.so.2
     "${link_flags[@]}" -o "${DARKCHESS_CUDA_TEST_OUT:-build/test_darkchess_cuda}"
 "$cuda_root/bin/nvcc" "${cuda_flags[@]}" -DPRECISION_FLOAT tests/test_board_reconstruction_cuda.cu \
     "${link_flags[@]}" -o build/test_board_reconstruction_cuda
+"$cuda_root/bin/nvcc" "${cuda_flags[@]}" -DPRECISION_FLOAT tests/test_live_branching_cuda.cu \
+    "${link_flags[@]}" -o build/test_live_branching_cuda
 echo "Built ${DARKCHESS_TRAINER_OUT:-build/puffer_darkchess} (PufferLib CUDA trainer)."
