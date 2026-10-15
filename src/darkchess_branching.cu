@@ -22,7 +22,7 @@ struct DCBranchPoint {
 };
 struct DCBranchEnv {
     uint64_t root=0;
-    int depth=0,captured=0,color=0,start_ply=0,steps=0;
+    int depth=0,captured[3]={},color=0,start_ply=0,steps=0;
     int pending_child=-1;
     bool initialized=false;
 };
@@ -41,7 +41,7 @@ struct DCBranchStats {
 };
 struct DCBranching {
     std::mutex mutex;
-    int capacity=0,total_slots=0,max_continuations=0,max_depth=0;
+    int capacity=0,total_slots=0,max_continuations=0,max_depth=0,max_captures_per_stage=1,max_captures_per_game=0;
     int middle_ply=0,middle_pieces=0,end_ply=0,end_pieces=0,min_pieces=0,remaining=0;
     int used[2]={};
     bool entropy_priority=false,balance=false,verify=false,distinct_first_moves=false;
@@ -161,6 +161,8 @@ static DCBranching* dc_branch_create(PuffeRL* p,Ini* ini) {
     b->total_slots=2*b->capacity;
     b->max_continuations=puf_ini_get(ini,"branching","max_continuations");
     b->max_depth=puf_ini_get(ini,"branching","max_depth");
+    b->max_captures_per_stage=puf_ini_get(ini,"branching","max_captures_per_stage");
+    b->max_captures_per_game=puf_ini_get(ini,"branching","max_captures_per_game");
     b->middle_ply=puf_ini_get(ini,"branching","middle_min_ply");
     b->middle_pieces=puf_ini_get(ini,"branching","middle_max_pieces");
     b->end_ply=puf_ini_get(ini,"branching","end_min_ply");
@@ -182,6 +184,8 @@ static DCBranching* dc_branch_create(PuffeRL* p,Ini* ini) {
     double sum=0;for(double probability:b->probabilities) {assert(isfinite(probability)&&probability>=0);sum+=probability;}
     assert(fabs(sum-1)<1e-6&&b->capacity>0&&b->max_continuations>=1&&b->max_continuations<=16);
     assert(b->max_depth>=1&&b->middle_ply>=1&&b->end_ply>=b->middle_ply&&b->remaining>=1);
+    assert(b->max_captures_per_stage>=1&&b->max_captures_per_stage<=64);
+    assert(b->max_captures_per_game>=0&&b->max_captures_per_game<=64);
     assert(isfinite(b->capture_probability)&&b->capture_probability>=0&&b->capture_probability<=1);
     assert(isfinite(b->random_fraction)&&b->random_fraction>=0&&b->random_fraction<=1);
     assert(b->color_tolerance>=0&&b->color_tolerance<=0.25);
@@ -236,7 +240,10 @@ static void dc_branch_begin(PuffeRL* p) {
     // Unconsumed points that expire do not exhaust an original game's quota.
     for(auto& point:b->points) if(point.ready&&point.uses==0&&point.source_env>=0) {
         auto& env=b->environments[point.source_env];
-        if(env.root==point.root) env.captured&=~(1<<point.stage);
+        if(env.root==point.root) {
+            env.captured[point.stage]=std::max(0,env.captured[point.stage]-1);
+            env.captured[0]=std::max(0,env.captured[0]-1);
+        }
     }
     for(auto& point:b->points) point.ready=false;
     for(auto& queue:b->queues) queue.clear();
@@ -333,7 +340,7 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
                 if(selected<0) selected=dc_branch_choose(p,buffer,3-requested,env.agents[1].policy,black);
             }
         }
-        meta.initialized=true;meta.steps=0;meta.captured=0;meta.pending_child=-1;
+        meta.initialized=true;meta.steps=0;std::fill_n(meta.captured,3,0);meta.pending_child=-1;
         int actual=0;
         if(selected>=0) {
             auto& point=b->points[selected];
@@ -393,7 +400,8 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
         if(meta.depth>=b->max_depth||dc_branch_random(b,buffer)>=b->capture_probability) continue;
         if(b->distinct_first_moves&&env.game.board.turn!=env.agent_color[0]) continue;
         int stage=dc_branch_stage(&env.game.board,b,env.max_plies);
-        if(!stage||(meta.captured&(1<<stage))) continue;
+        if(!stage||meta.captured[stage]>=b->max_captures_per_stage) continue;
+        if(b->max_captures_per_game&&meta.captured[0]>=b->max_captures_per_game) continue;
         Agent* moving=&env.agents[env.game.board.turn==env.agent_color[0]?0:1];
         int legal=0;for(int a=0;a<DC_NOOP;a++) legal+=moving->action_mask[a]!=0;
         if(legal<=1) continue;
@@ -417,7 +425,7 @@ static void dc_branch_prepare(PuffeRL* p,int buffer,int timestep,cudaStream_t st
             }
         }
         b->stats.environment_clone_seconds+=dc_branch_clock()-copy_start;
-        b->copied[buffer]=true;meta.captured|=1<<stage;
+        b->copied[buffer]=true;meta.captured[stage]++;meta.captured[0]++;
         if(b->verify) b->stats.verified_captures++;
         int row=dc_branch_physical(p,&env.agents[0])-offset;
         b->entropy_rows_host[buffer][pending.size()]=row;
@@ -572,6 +580,7 @@ static void dc_branch_log(PuffeRL* p,Dict* log) {
         snprintf(key,sizeof(key),"branch/fallback_%s",names[stage]);dict_set(log,key,s.fallback[stage]);
         snprintf(key,sizeof(key),"branch/generated_%s",names[stage]);dict_set(log,key,s.generated[stage]);
         snprintf(key,sizeof(key),"branch/start_%s_mean_ply",names[stage]);dict_set(log,key,s.started[stage]?s.selected_ply[stage]/s.started[stage]:0);
+        snprintf(key,sizeof(key),"branch/target_%s_fraction",names[stage]);dict_set(log,key,b->probabilities[stage]);
     }
     dict_set(log,"branch/generated",s.generated[1]+s.generated[2]);dict_set(log,"branch/consumed",s.consumed);
     dict_set(log,"branch/distinct_roots_this_rollout",b->consumed_roots.size());
@@ -598,6 +607,9 @@ static void dc_branch_log(PuffeRL* p,Dict* log) {
     dict_set(log,"branch/setup_seconds",s.setup_seconds);
     dict_set(log,"branch/setup_action_probability",s.setup_moves?s.setup_probability/s.setup_moves:0);
     dict_set(log,"branch/setup_training_transitions",0);
+    dict_set(log,"branch/capture_probability",b->capture_probability);
+    dict_set(log,"branch/max_captures_per_stage",b->max_captures_per_stage);
+    dict_set(log,"branch/max_captures_per_game",b->max_captures_per_game);
     for(int color=0;color<2;color++) for(int turn=0;turn<2;turn++) {
         char key[128];snprintf(key,sizeof(key),"branch/generated_%s_%s_to_move",color?"black":"white",turn?"black":"white");
         dict_set(log,key,s.generated_colors[color][turn]);

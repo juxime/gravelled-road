@@ -178,6 +178,21 @@ class SharedLeagueTests(unittest.TestCase):
                 options=shared.training_options(folder,worker,state,524288)
                 self.assertEqual(options.get('branching.distinct_first_moves',0),int(method=='branching'))
 
+    def test_snapshot_sampling_overrides_apply_only_to_branching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            settings=dict(initial_probability=.2,middle_probability=.8*2/3,
+                          end_probability=.8/3,capture_probability=1,max_captures_per_stage=5,max_captures_per_game=5,
+                          capacity_per_stage=4096,restore_capacity=16384)
+            for method in shared.METHODS:
+                worker=self.worker(method);worker['branching_options']=settings
+                options=shared.training_options(folder,worker,state,524288)
+                self.assertAlmostEqual(options['branching.initial_probability'],.2 if method=='branching' else .4)
+                self.assertAlmostEqual(sum(options['branching.'+p+'_probability'] for p in ['initial','middle','end']),1)
+                self.assertEqual(options.get('branching.max_captures_per_stage'),5 if method=='branching' else None)
+                self.assertEqual(options.get('branching.max_captures_per_game'),5 if method=='branching' else None)
+                self.assertEqual(options.get('branching.capacity_per_stage'),4096 if method=='branching' else None)
+
     def test_promotion_preserves_head_tags_and_updates_shared_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);state=self.fixture(folder)

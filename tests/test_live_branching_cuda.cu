@@ -56,7 +56,7 @@ static void test_interior_seed_and_gradient_cut(int T,bool tiled) {
     cudaFree(alloc.mem);
 }
 
-static PuffeRL* create_test_trainer(bool distinct=false) {
+static PuffeRL* create_test_trainer(bool distinct=false,int captures=1) {
     Ini ini={};puf_ini_load_env(&ini,"darkchess",0,nullptr);
     const char* options[][2]={
         {"base.async","0"},{"base.cudagraphs","1"},{"base.reset_every_horizon","0"},
@@ -76,6 +76,12 @@ static PuffeRL* create_test_trainer(bool distinct=false) {
         {"selfplay.enabled","0"},{"selfplay.eval_bot_games","0"}};
     for(auto& option:options) puf_ini_put(&ini,option[0],option[1]);
     puf_ini_put(&ini,"branching.distinct_first_moves",distinct?"1":"0");
+    puf_ini_put(&ini,"branching.max_captures_per_stage",captures==1?"1":"5");
+    puf_ini_put(&ini,"branching.max_captures_per_game",captures==1?"0":"5");
+    if(captures>1) {
+        puf_ini_put(&ini,"branching.capacity_per_stage","256");
+        puf_ini_put(&ini,"branching.restore_capacity","1024");
+    }
     TrainContext context={.rank=0,.world_size=1,.gpu_id=0,.artifact_owner=1};
     return create_pufferl(&ini,&context);
 }
@@ -124,8 +130,8 @@ static void verify_recorded_probability(PuffeRL* p) {
     cudaFree(alloc.mem);
 }
 
-static void test_live_mode(bool distinct) {
-    auto* p=create_test_trainer(distinct);auto* b=p->branching;
+static void test_live_mode(bool distinct,int captures=1) {
+    auto* p=create_test_trainer(distinct,captures);auto* b=p->branching;
     uint64_t frozen=policy_parameter_hash(&p->policies[1]);
     rollouts(p);
     assert(b->stats.verified_captures>0&&b->stats.verified_restores>0);
@@ -151,6 +157,19 @@ static void test_live_mode(bool distinct) {
         assert(b->stats.consumed_colors[0][0]==0&&b->stats.consumed_colors[1][1]==0);
     }
     for(auto& env:b->environments) assert(env.depth<=1);
+    if(captures>1) {
+        bool multiple=false;
+        for(size_t i=0;i<b->points.size();i++) if(b->points[i].ready)
+            for(size_t j=0;j<i;j++) if(b->points[j].ready&&b->points[i].root==b->points[j].root
+                    &&b->points[i].stage==b->points[j].stage) multiple=true;
+        assert(multiple&&"No multiple live points from the same root were captured");
+        for(auto& env:b->environments) for(int count:env.captured) assert(count<=captures);
+        for(size_t i=0;i<b->points.size();i++) if(b->points[i].ready) {
+            int same_root=0;
+            for(auto& point:b->points) if(point.ready&&point.root==b->points[i].root) same_root++;
+            assert(same_root<=captures&&"Per-game snapshot cap was exceeded across stages");
+        }
+    }
     verify_recorded_probability(p);
     auto* old_state=&b->points[0];uint64_t previous_phase=b->phase;
     train_impl(p,nullptr);
@@ -222,6 +241,6 @@ int main() {
     test_interior_seed_and_gradient_cut(4,false);
     test_interior_seed_and_gradient_cut(128,true);
     test_ranked_alternatives();test_setup_game();
-    test_live_mode(false);test_live_mode(true);
+    test_live_mode(false);test_live_mode(true);test_live_mode(true,5);
     puts("Interior RNN restore, finite differences, gradient boundaries, live two-player memory, on-policy logp/value, pool compatibility, version expiry and parallel color checks passed");
 }

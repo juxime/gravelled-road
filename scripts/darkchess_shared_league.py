@@ -177,6 +177,12 @@ def training_options(folder, worker, state, steps):
     }
     if method == 'branching' and worker.get('distinct_first_moves', False):
         options['branching.distinct_first_moves'] = 1
+    if method == 'branching':
+        settings=worker.get('branching_options',{})
+        for key in ('initial_probability','middle_probability','end_probability',
+                    'capture_probability','max_captures_per_stage','max_captures_per_game',
+                    'capacity_per_stage','restore_capacity'):
+            if key in settings:options['branching.'+key]=settings[key]
     return options
 
 
@@ -203,6 +209,7 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
         bot.update(method=worker['method'], worker_steps=worker['total_steps'],
                    reconstruction_lambda=worker['reconstruction_lambda'],
                    distinct_first_moves=worker.get('distinct_first_moves', False),
+                   branching_options=copy.deepcopy(worker.get('branching_options',{})),
                    qualified_pool_version=snapshot['version'])
         current['pool'] = [b['id'] for b in select_pool(current['archive'], current['pool_seed'])]
         current['version'] += 1

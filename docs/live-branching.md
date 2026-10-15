@@ -24,8 +24,11 @@ checks both players' observation hashes and actual CUDA memories.
 The original game continues. Children keep their own action-sampling streams;
 scripted opponent RNGs are split independently. No opening observations are
 replayed. A snapshot has at most three children by default, and those children
-cannot branch again (`max_depth=1`). At most one point per stage per root history
-is captured, and queues are partitioned by opponent, learner color and side to
+cannot branch again (`max_depth=1`). The default captures at most one point per
+stage per root history; `max_captures_per_stage` allows more. An optional
+`max_captures_per_game` bounds the combined middle/end count (zero disables that
+additional bound). Unused expired snapshots release quota; consumed snapshots
+continue to count against that original game's quota. Queues are partitioned by opponent, learner color and side to
 move. Used storage remains immutable until PPO completes.
 
 Snapshots expire at every PPO update. Capture and consumption happen within the
@@ -58,7 +61,7 @@ Only positions where the learner is to move can be captured. The original
 trajectory's sampled move is already tried; each child takes a different
 remaining legal action in descending policy-probability order (at most
 `max_continuations`, or the number of alternatives available). The stage filters
-and requested 40/40/20 start proportions are unchanged.
+are unchanged.
 
 Capture stores both players' actual recurrent carries after they observe the
 snapshot, reusing the ordinary inference pass. Children restore those carries
@@ -91,6 +94,14 @@ require at least 16 plies and at most 30 pieces; end positions require at least
 multiple legal choices and remaining draw-clock/ply budget are required.
 Empty queues try the other intermediate stage, then the initial position.
 Requested fractions, actual fractions and fallbacks are all logged.
+
+The current shared branching worker overrides the defaults: 20% fresh / 80%
+snapshot requests (middle/end in a 2:1 ratio), capture probability 1, and five
+snapshots per original game across both stages, each with up to three children.
+These are different saved positions, not extra repetitions of one action.
+An original game need not reach five eligible positions. At each PPO update all
+cached positions expire, so the configured request split is not a guarantee of
+the measured episode-start split. The dashboard displays both separately.
 
 In the initial profile endgames are scarce. Actual starts are approximately
 47% initial / 52% middle / 1% end. This is not a successful realization of the
