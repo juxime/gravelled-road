@@ -104,6 +104,16 @@ It shows live steps, learner throughput, promotion checks, shared pool membershi
 reconstruction metrics, branch statistics and Black exposure. Curves break when
 the evaluated pool version changes, avoiding comparisons across different opponents.
 
+The hosted Training Lab at https://darkchess-training-lab.juliaxm.chatgpt.site
+shows all three learners, their shared opponent pool and each frozen bot's method
+and freeze time. `scripts/darkchess_shared_dashboard_feed.py` publishes schema-2
+telemetry every 60 seconds from existing logs (about 0.03 CPU seconds per update,
+no GPU queries or additional games). Native metric timestamps determine whether
+a learner is stale; publishing a fresh snapshot does not imply fresh training.
+The service token is accepted as a JSON line on stdin and kept only in memory.
+The publisher uses `shared-dashboard-publisher.lock` to prevent duplicates.
+The hosted shared feed is stored separately from the retired single-learner feed.
+
 To restart the group manually inside the allocation (only if it is stopped):
 
 ```bash

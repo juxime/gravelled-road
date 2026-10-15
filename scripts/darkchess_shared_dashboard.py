@@ -19,7 +19,7 @@ def lines(path):
     return output
 
 
-def snapshot(folder):
+def snapshot(folder, include_gpu=True):
     state=json.loads((folder/'registry.json').read_text())
     workers={}
     for method in METHODS:
@@ -49,11 +49,12 @@ def snapshot(folder):
             'job':worker.get('job'),'steps':max(worker['total_steps'],worker['run_base_steps']+metrics.get('agent_steps',0)),
             'metrics':metrics,'history':history[-500:], 'last':worker.get('last_evaluation')}
     gpu=''
-    try:
-        result=subprocess.run(['nvidia-smi','--query-gpu=name,memory.used,memory.total,utilization.gpu',
-            '--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=3)
-        if result.returncode==0:gpu=result.stdout.strip().splitlines()[0]
-    except (OSError,subprocess.TimeoutExpired):pass
+    if include_gpu:
+        try:
+            result=subprocess.run(['nvidia-smi','--query-gpu=name,memory.used,memory.total,utilization.gpu',
+                '--format=csv,noheader,nounits'],capture_output=True,text=True,timeout=3)
+            if result.returncode==0:gpu=result.stdout.strip().splitlines()[0]
+        except (OSError,subprocess.TimeoutExpired):pass
     return {'at':time.time(),'started':state['created_at'],'version':state['version'],
         'archive_count':len(state['archive']),'workers':workers,'gpu':gpu,
         'pool':[{'id':b['id'],'method':b.get('method','baseline'),'recent':i<4}

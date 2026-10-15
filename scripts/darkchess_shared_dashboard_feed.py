@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Publish existing shared-league telemetry to a private Sites dashboard.
+
+No games, GPU queries, or training changes. Service credentials are accepted only
+as one JSON line on stdin and remain in memory; they never enter logs or payloads.
+Without --site, print one schema-2 snapshot for local inspection.
+"""
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+from darkchess_shared_dashboard import METHODS, snapshot
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_STATE = ROOT / "logs/shared_league"
+
+
+def timestamp(seconds=None):
+    value = datetime.now(timezone.utc) if seconds is None else datetime.fromtimestamp(seconds, timezone.utc)
+    return value.isoformat()
+
+
+def matchup(row):
+    """Whitelist public evaluation fields; never copy checkpoint paths."""
+    return {key: row[key] for key in
+            ("name", "wins", "draws", "losses", "score", "white", "black", "invalids", "mean_plies")
+            if key in row}
+
+
+class Collector:
+    def __init__(self, folder):
+        self.folder = Path(folder).resolve()
+        self.cache = {}
+
+    def report(self, value):
+        if not value:
+            return None
+        path = Path(value).resolve()
+        if not path.is_relative_to(self.folder) or not path.is_file():
+            return None
+        signature = (path.stat().st_mtime_ns, path.stat().st_size)
+        if self.cache.get(path, (None,))[0] != signature:
+            self.cache[path] = (signature, json.loads(path.read_text()))
+        return self.cache[path][1]
+
+    def snapshot(self):
+        # The existing collector handles training tails and bounded evaluation
+        # histories. GPU querying is explicitly disabled for this cheap feed.
+        data = snapshot(self.folder, include_gpu=False)
+        state = json.loads((self.folder / "registry.json").read_text())
+        now = data["at"]
+        for method in METHODS:
+            directory = self.folder / "workers" / method
+            worker = data["workers"][method]
+            active_path = directory / "active.json"
+            active = json.loads(active_path.read_text()) if active_path.exists() else {}
+            metrics_path = Path(active.get("metrics", directory / "missing.jsonl")).resolve()
+            modified = metrics_path.stat().st_mtime if metrics_path.is_relative_to(self.folder) and metrics_path.is_file() else None
+            worker["metricsUpdatedAt"] = timestamp(modified) if modified is not None else None
+            worker["metricsAgeSeconds"] = max(0, now - modified) if modified is not None else None
+            worker["stale"] = modified is None or now - modified > 180
+            last = worker.get("last")
+            report = self.report(last.get("probe")) if last else None
+            if last:
+                worker["last"] = {key: value for key, value in last.items() if key != "probe"}
+            worker["evaluation"] = None
+            if report:
+                worker["evaluation"] = {
+                    "at": report.get("at", last.get("at")),
+                    "poolVersion": last.get("pool_version"),
+                    "currentPool": last.get("pool_version") == state["version"],
+                    "games": report["games_per_opponent"],
+                    "opponents": [matchup(row) for row in report["opponents"]],
+                }
+        archive = []
+        for bot in state["archive"]:
+            confirmation = bot.get("confirmation", {})
+            games = confirmation.get("games_per_opponent")
+            rows = confirmation.get("opponents", [])
+            archive.append({
+                "id": bot["id"], "method": bot.get("method", "baseline"),
+                "createdAt": bot["created_at"], "steps": bot.get("worker_steps", bot.get("total_steps")),
+                "poolMember": bot["id"] in state["pool"], "games": games,
+                "minimumWinRate": min((row["wins"] / games for row in rows), default=None) if games else None,
+                "matchups": [matchup(row) for row in rows],
+            })
+        data.update(schema=2, updatedAt=timestamp(now), stateUpdatedAt=state.get("updated_at"),
+                    threshold=state["threshold"], randomShare=0, currentPool=data["pool"], archive=archive,
+                    configuration={"recent": 4, "older": 4, "probeGames": state["probe_games"],
+                                   "confirmationGames": state["confirmation_games"],
+                                   "reconstructionLambda": state["reconstruction_lambda"],
+                                   "checkpointEvery": state["checkpoint_interval"] * state["total_agents"] * 64})
+        return data
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Keep the service token scoped to the supplied HTTPS origin.
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+def request_site(site, token, route, payload=None):
+    request = urllib.request.Request(
+        site + route, data=payload,
+        headers={"Content-Type": "application/json", "OAI-Sites-Authorization": "Bearer " + token},
+        method="POST" if payload is not None else "GET")
+    with urllib.request.build_opener(NoRedirect()).open(request, timeout=20) as response:
+        if response.status != 200:
+            raise RuntimeError("Unexpected HTTP status")
+        return response.read()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, default=DEFAULT_STATE)
+    parser.add_argument("--site")
+    parser.add_argument("--interval", type=int, default=60)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--daemon", action="store_true")
+    mode.add_argument("--once", action="store_true")
+    mode.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    if args.interval < 5:
+        parser.error("Use an interval of at least five seconds")
+    collector = Collector(args.state)
+    if not args.site:
+        if args.daemon or args.check:
+            parser.error("--daemon and --check require --site")
+        print(json.dumps(collector.snapshot(), allow_nan=False))
+        return 0
+    parsed = urllib.parse.urlsplit(args.site)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        parser.error("Use an HTTPS Site without credentials, query, or fragment")
+    site = args.site.rstrip("/")
+    try:
+        token = json.loads(sys.stdin.readline())["service_token"]
+        if not isinstance(token, str) or not token or "\r" in token or "\n" in token:
+            raise ValueError()
+    except (KeyError, TypeError, ValueError):
+        print(json.dumps({"status": "failed", "error": "InvalidStdinCredential"}), flush=True)
+        return 1
+    if args.check:
+        try:
+            result = json.loads(request_site(site, token, "/api/live"))
+            print(json.dumps({"status": "available", "schema": result.get("schema"),
+                              "updatedAt": result.get("updatedAt"),
+                              "workers": {name: result.get("workers", {}).get(name, {}).get("status") for name in METHODS}}))
+            return 0
+        except Exception as error:
+            print(json.dumps({"status": "failed", "error": type(error).__name__}), flush=True)
+            return 1
+    # Lock before forking so the caller can tell if a publisher already exists.
+    with (collector.folder / "shared-dashboard-publisher.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"status": "already_running"}), flush=True)
+            return 0
+        if args.daemon:
+            pid = os.fork()
+            if pid:
+                print(json.dumps({"publisher_pid": pid, "host": socket.gethostname(), "interval": args.interval}), flush=True)
+                return 0
+            os.setsid()
+            log = os.open(collector.folder / "shared-dashboard-publisher.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            empty = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(empty, 0)
+            os.dup2(log, 1)
+            os.dup2(log, 2)
+            os.close(empty)
+            os.close(log)
+        while True:
+            try:
+                payload = json.dumps(collector.snapshot(), allow_nan=False).encode()
+                request_site(site, token, "/api/ingest", payload)
+                print(json.dumps({"at": timestamp(), "status": "updated", "bytes": len(payload)}), flush=True)
+                if args.once:
+                    return 0
+            except Exception as error:
+                # Exception details may contain request metadata; publish only its type.
+                print(json.dumps({"at": timestamp(), "status": "retrying" if not args.once else "failed",
+                                  "error": type(error).__name__}), flush=True)
+                if args.once:
+                    return 1
+            time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
