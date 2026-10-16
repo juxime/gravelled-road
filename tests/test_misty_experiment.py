@@ -1,5 +1,6 @@
 """Run using the isolated Misty venv after building misty_bridge.so."""
 import argparse
+import ctypes
 import json
 from pathlib import Path
 import sys
@@ -15,6 +16,17 @@ from export_misty_imitation import export
 
 
 class ImitationContractTests(unittest.TestCase):
+    def test_strength_counts_exclude_incomplete_color_pairs_and_do_not_award_timeouts(self):
+        from evaluate_misty_match import summarize
+        rows=[dict(pair=0,reconstruction_color=1,status='complete',result=1,plies=20),
+              dict(pair=0,reconstruction_color=-1,status='complete',result=-1,plies=24),
+              dict(pair=1,reconstruction_color=1,status='complete',result=1,plies=30),
+              dict(pair=1,reconstruction_color=-1,status='failed',error='timeout',plies=10)]
+        result=summarize(rows)
+        self.assertEqual((result['games_completed'],result['wins'],result['draws'],result['losses']),(2,1,0,1))
+        self.assertEqual(result['by_color'],dict(white=[1,0,0],black=[0,0,1]))
+        self.assertEqual(result['failed_games'],1);self.assertEqual(result['unpaired_finished_games'],1)
+
     def test_export_rejects_missing_recurrent_observation(self):
         self.reject([dict(ply=0,teacher_action=877,legal_actions=[877]),
                      dict(ply=2,teacher_action=877,legal_actions=[877])],'recurrent')
@@ -50,6 +62,27 @@ class ImitationContractTests(unittest.TestCase):
 
 
 class RustNativeIntegrationTests(unittest.TestCase):
+    def test_cpu_sampling_is_legal_seeded_and_preserves_offturn_noop(self):
+        from misty_native import Native
+        native=Native();game=native.lib.game_create()
+        with tempfile.TemporaryDirectory() as temp:
+            weights=Path(temp)/'zeros.bin';np.zeros(23996416//4,dtype=np.float32).tofile(weights)
+            policy=native.lib.cpu_policy_create(str(weights).encode())
+            try:
+                choices=[];legal=set(native.moves(game,1).values())
+                for seed in range(1,17):
+                    repeated=[]
+                    for _ in range(2):
+                        native.lib.cpu_policy_reset(policy);rng=ctypes.c_uint64(seed)
+                        self.assertEqual(native.lib.cpu_policy_sample(policy,game,-1,ctypes.byref(rng)),4672)
+                        self.assertEqual(rng.value,seed)
+                        repeated.append(native.lib.cpu_policy_sample(policy,game,1,ctypes.byref(rng)))
+                    self.assertEqual(repeated[0],repeated[1]);self.assertIn(repeated[0],legal)
+                    choices.append(repeated[0])
+                self.assertGreater(len(set(choices)),1)
+            finally:native.lib.cpu_policy_destroy(policy)
+        native.lib.bridge_free(game)
+
     def test_rules_and_encoding_parity_with_native_referee(self):
         from check_misty_compatibility import check
         result=check(samples=100)

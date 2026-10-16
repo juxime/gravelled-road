@@ -20,6 +20,7 @@ class Native:
             'cpu_policy_create':([c.c_char_p],c.c_void_p),
             'cpu_policy_reset':([c.c_void_p],None),
             'cpu_policy_action':([c.c_void_p,c.c_void_p,c.c_int],c.c_int),
+            'cpu_policy_sample':([c.c_void_p,c.c_void_p,c.c_int,c.POINTER(c.c_uint64)],c.c_int),
             'cpu_policy_destroy':([c.c_void_p],None)}
         for name,(args,result) in types.items():
             f=getattr(self.lib,name);f.argtypes=args;f.restype=result

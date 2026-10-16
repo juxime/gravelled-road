@@ -1,5 +1,32 @@
 # Cheap fixed engine opponent
 
+## Reconstruction versus Misty strength trial, 2026-10-16
+
+Frozen reconstruction `b0387` (7,795,113,984 worker steps) played 32 games
+against Rust Misty v1.6, paired across 16 seeds with one game per color.
+Reconstruction scored 1 win, 0 draws and 31 losses (3.125% wins): 0/16 wins
+as White and 1/16 as Black. All games completed with legal native actions;
+there were no adapter errors or belief-cap hits. Every loss ended on the
+reconstruction move that left its king capturable under the native referee.
+
+Both players received fog-only observations. Reconstruction used stochastic
+masked CPU inference and advanced its shared RNN on every ply. Misty's search
+target was 0.1 seconds, with a 100,000-world belief cap and the existing
+Stockfish 8 depth-1 leaf engine. Its actual mean / p95 decision time was
+0.476 / 2.091 seconds over 664 decisions. The trial took 324.7 seconds on
+two otherwise spare physical CPU cores and did not use the training GPU.
+The native immediate king-exposure rule is retained; Misty's search assumes
+king capture, so this is a benchmark of the adapted configuration.
+
+A separate 16-game CPU sanity check of the same reconstruction snapshot won
+all games against the final paused baseline, with eight games per color.
+This supports the CPU inference path functioning, rather than establishing
+a calibrated playing rating. Raw games, pinned inputs, CPU control and summary
+are in `logs/misty_strength_b0387_20261016_01s/`. Run future trials with
+`scripts/evaluate_misty_match.py`; incomplete color pairs and failed requests
+are reported separately and excluded from balanced win rates. Live PPO,
+pretraining and the production opponent pool were unchanged by this trial.
+
 ## Isolated Misty benchmark, 2026-10-16
 
 Branch `codex/misty-opponent-benchmark` adds a fog-only IPC opponent, a separate
