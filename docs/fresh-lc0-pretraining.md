@@ -165,6 +165,13 @@ device-side metric accumulation measured about 0.29 seconds. Component timings
 vary with concurrent PPO; the execution-upgrade artifacts retain the complete
 before/after live throughput windows separately from these timings.
 
+The deployed live run increased from 517.5 fresh labels/second over a 361-second
+window to 956.9 over a 149-second window, approximately 1.85 times the throughput
+on the same allocation. Both windows include generation, training, complete
+checks and checkpointing. This is a short live comparison under concurrent PPO,
+not a fixed-workload hardware benchmark. Data generation now accounts for about
+59% of the measured interval. The expert guard recorded zero bad checks.
+
 The deployed upgrade resumes the same model, Adam state, elapsed schedule,
 novelty ledger, validation sets, expert baseline and guard counter. The prior
 resume file and benchmark results are kept under
