@@ -49,6 +49,17 @@ def terminate(process):
         process.wait()
 
 
+def acquire_supervisor(lock,folder,method,watch=False):
+    """A Slurm guardian can wait for an existing detached supervisor safely."""
+    while True:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if not watch or stopped(folder,method):return False
+            time.sleep(5)
+
+
 def supervise(args):
     folder=args.state.resolve();directory=folder/'workers'/args.worker
     failures=0
@@ -94,11 +105,11 @@ def main():
     parser.add_argument('--steps',type=int,default=1000000000000)
     parser.add_argument('--stall-seconds',type=int,default=600)
     parser.add_argument('--daemon',action='store_true')
+    parser.add_argument('--watch-existing',action='store_true')
     args=parser.parse_args();directory=args.state.resolve()/'workers'/args.worker
     if args.stall_seconds<60:parser.error('Stall timeout must be at least 60 seconds')
     with (directory/'supervisor.lock').open('a') as lock:
-        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
+        if not acquire_supervisor(lock,args.state.resolve(),args.worker,args.watch_existing):
             print(json.dumps(dict(status='already_supervised',worker=args.worker)),flush=True);return 0
         if args.daemon:
             pid=os.fork()

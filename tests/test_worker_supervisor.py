@@ -1,4 +1,5 @@
 import json
+import fcntl
 from pathlib import Path
 import sys
 import tempfile
@@ -12,6 +13,16 @@ import darkchess_worker_supervisor as supervisor
 
 
 class WorkerSupervisorTests(unittest.TestCase):
+    def test_guardian_waits_without_duplicating_a_live_detached_supervisor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);self.fixture(folder);path=folder/'supervisor.lock'
+            with path.open('a') as owner,path.open('a') as watcher:
+                fcntl.flock(owner,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                self.assertFalse(supervisor.acquire_supervisor(watcher,folder,'branching'))
+                with patch.object(supervisor.time,'sleep',side_effect=lambda _:fcntl.flock(owner,fcntl.LOCK_UN)) as sleep:
+                    self.assertTrue(supervisor.acquire_supervisor(watcher,folder,'branching',watch=True))
+                sleep.assert_called_once_with(5)
+
     def fixture(self,folder):
         d=folder/'workers/branching';d.mkdir(parents=True)
         plan=dict(id='fresh',status='pending',progress=str(folder/'progress.json'))

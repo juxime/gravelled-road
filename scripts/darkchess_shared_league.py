@@ -574,7 +574,7 @@ def run_group(args):
         def launch(method):
             output=(folder/'workers'/method/'manager.out').open('a')
             process=subprocess.Popen([str(PYTHON),str(ROOT/'scripts/darkchess_worker_supervisor.py'),
-                '--state',str(folder),'--worker',method,'--steps',str(args.steps)],
+                '--state',str(folder),'--worker',method,'--steps',str(args.steps),'--watch-existing'],
                 cwd=ROOT,stdout=output,stderr=subprocess.STDOUT)
             output.close()
             return process
