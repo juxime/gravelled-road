@@ -1,5 +1,39 @@
 # Cheap fixed engine opponent
 
+Current reconstruction-only configuration (2026-10-16): baseline PPO is paused,
+while the independent fresh-data reconstruction pretrainer continues. Recurrent
+PPO uses 80% frozen-pool lanes, 10% mixed Stockfish/frozen-reconstruction lanes,
+and 10% lanes where the opponent's first five turns use Stockfish, then the
+same frozen reconstruction bot takes over. With 1,024 games, rounding gives
+819 / 103 / 102 lanes. The eight neural opponents and their relative weights
+remain intact, including archived baseline and branching bots. Both engine
+variants share one extra GPU policy slot; its frozen RNN observes every ply.
+The shared controller refreshes that slot on each reconstruction promotion.
+
+An optional bounded per-thread cache stores four shallow-engine samples for
+each exact FEN, with skill, node budget and depth included in the key. Native
+legality is checked again on hits. It is enabled only for PPO; pretraining and
+independent evaluation use fresh engine calls. This bounds storage to about
+1.3 MB per environment thread and retains some skill-level move variation.
+
+Six-update, identical-checkpoint trials in the existing allocation measured
+50.1–51.0k environment plies/s for frozen-only PPO, 35.3k for 20% mixed-engine
+PPO, and 38.3k for 80/10/10 (including auxiliary reconstruction training).
+The latter had 58.5% engine-cache hits and zero invalid moves or engine errors.
+Without caching it measured 33.8k. These short trials are throughput checks,
+not evidence of improved playing strength. Logs and commands are in
+`logs/reconstruction_80_10_10_cached_20261016/results.json`.
+
+The training wrapper enforces `ppo_enabled_workers` before starting CUDA, even
+for an older manager finishing pretraining. Completed offline artifacts stay
+held separately when their PPO slot is disabled. A controlled infrastructure
+restart preserves network/head, saved step counts and entropy phase, but
+restarts the native PPO optimizer. Later frozen-opponent refreshes hot-load
+without restarting the optimizer. The original 90% neural promotion gate stays
+in place; periodic color-balanced pure-Stockfish probes track the short-term
+goal separately. Misty is excluded from the live rollout loop based on the
+separate Misty benchmark.
+
 The optional `bot_policy=3` opponent mixes a persistent CPU Stockfish 8 engine
 with the existing fog-only tactical bot. Stockfish may see the complete board;
 the recurrent learner still receives exactly its native fog observations.

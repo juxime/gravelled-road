@@ -176,9 +176,9 @@ static void test_hybrid_sparring_layout_and_recurrent_carry() {
         {"auxiliary.board_reconstruction","0"},{"base.async","0"},{"base.cudagraphs","1"},
         {"env.num_agents","2"},{"env.num_bots","0"},{"env.bot_policy","3"},
         {"env.engine_move_probability","0"},{"env.engine_neural_fallback","1"},
-        {"env.random_opponent_percent","0.15"},
+        {"env.random_opponent_percent","0.2"},
         {"selfplay.enabled","0"},{"vec.num_policies","10"},{"vec.hist_policy_percent","1"},
-        {"vec.league_layout","1"},{"vec.engine_sparring_share","0.15"},
+        {"vec.league_layout","1"},{"vec.engine_sparring_share","0.2"},{"vec.engine_opening_share","0.1"},
         {"vec.total_agents","512"},{"vec.num_buffers","2"},{"vec.num_threads","2"},
         {"vec.hist_policy_hidden_size","64"},{"vec.hist_policy_num_layers","1"},
         {"policy.hidden_size","64"},{"policy.num_layers","1"},
@@ -188,15 +188,20 @@ static void test_hybrid_sparring_layout_and_recurrent_carry() {
     PuffeRL* p=create_pufferl(&ini,&context);
     assert(p->num_policies==10);
     assert(p->vec->policy_layout[1]==128);
-    assert(p->vec->policy_layout[10]-p->vec->policy_layout[9]==19);
+    assert(p->vec->policy_layout[10]-p->vec->policy_layout[9]==26);
+    int opening_count=0,neural_count=0;
     for(int e=0;e<p->vec->size;e++) {
         Env* env=&p->vec->envs[e];
         bool sparring=env->agents[1].policy==9;
+        opening_count+=env->engine_opening_moves==5;
+        neural_count+=!sparring;
         for(int episode=0;episode<4;episode++) {
             puf_reset(env);
             assert(env->num_bots==sparring);
+            assert(env->opponent_moves==0);
         }
     }
+    assert(opening_count==26&&neural_count==204);
     env_restart(p);  // Upload observations after the manual reset assertions.
     uint64_t frozen=policy_parameter_hash(&p->policies[9]);
     rollouts(p);
@@ -209,7 +214,7 @@ static void test_hybrid_sparring_layout_and_recurrent_carry() {
     assert(policy_parameter_hash(&p->policies[9])==frozen);
     for(int e=0;e<p->vec->size;e++)assert(p->vec->envs[e].log.invalids==0);
     close_pufferl(p);
-    puts("Hybrid layout retains eight neural opponents, fixed sparring lanes, frozen weights and recurrent carry");
+    puts("80/10/10 layout retains eight neural opponents, both engine variants, frozen weights and recurrent carry");
 }
 
 int main() {

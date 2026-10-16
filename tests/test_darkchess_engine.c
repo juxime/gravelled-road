@@ -18,6 +18,13 @@ int main(void) {
     assert(dc_step(&game,action,10000)>=0);
     assert(dc_engine_action_at_skill(&game.board,2)>=0&&dc_uci_client.skill==2);
     assert(dc_engine_action_at_skill(&game.board,0)>=0&&dc_uci_client.skill==0);
+    setenv("DARKCHESS_ENGINE_CACHE","1",1);
+    unsigned long hits=dc_engine_cache_hits;
+    for(int i=0;i<10;i++)assert(dc_engine_action_at_skill(&game.board,0)>=0);
+    assert(dc_engine_cache_hits>=hits+6);
+    hits=dc_engine_cache_hits;
+    assert(dc_engine_action_at_skill(&game.board,2)>=0&&dc_engine_cache_hits==hits);
+    unsetenv("DARKCHESS_ENGINE_CACHE");
     dc_engine_close();
     // An unavailable engine is detectable and never becomes a random policy.
     setenv("DARKCHESS_ENGINE","/nonexistent/darkchess-engine",1);
@@ -38,6 +45,13 @@ int main(void) {
     Env env={0};env.bot_policy=3;env.engine_move_probability=0;env.engine_neural_fallback=1;
     env.game=game;float neural_action=(float)action;env.agents[1].actions=&neural_action;
     assert(dc_bot_action(&env)==action);
+    // The opening limit counts opponent turns across calls, not total plies.
+    // A missing engine records errors for exactly N attempts, then uses the
+    // validated neural action even when the mixed advice probability is one.
+    env.engine_opening_moves=5;env.engine_move_probability=1;env.opponent_moves=0;
+    for(int i=0;i<8;i++)assert(dc_bot_action(&env)==action);
+    assert(env.log.engine_moves==5&&env.log.engine_errors==5);
+    assert(env.opponent_moves==8);
     unlink(settings);unsetenv("DARKCHESS_ENGINE_CURRICULUM_FILE");
     puts("engine protocol, native legality, immutable learner observation: OK");
 }

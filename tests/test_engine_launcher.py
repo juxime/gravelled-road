@@ -9,6 +9,15 @@ import train_darkchess_engine as launch
 
 
 class EngineLauncherTests(unittest.TestCase):
+    def test_disabled_ppo_slot_exits_before_engine_or_gpu_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);worker=folder/'workers/branching';worker.mkdir(parents=True)
+            (folder/'registry.json').write_text(json.dumps(dict(ppo_enabled_workers=['reconstruction'])))
+            with patch.object(sys,'argv',['launcher','train','--selfplay.checkpoint_callback_state='+str(worker)]),patch.object(launch.os,'execve') as execute:
+                launch.main()
+            execute.assert_not_called()
+            self.assertTrue((worker/'STOP').exists())
+
     def test_only_opponent_curriculum_overrides_original_ppo_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);worker=folder/'workers/baseline';worker.mkdir(parents=True)

@@ -24,6 +24,15 @@ typedef struct {
 } DCUCI;
 static __thread DCUCI dc_uci_client={-1,0,-1,{0},0};
 
+// Optional, bounded PPO-only memoization. Four engine samples per exact FEN
+// retain skill-level variation. Search settings are part of the key; every hit
+// is still checked against the native referee. Offline teachers leave it off.
+#define DC_ENGINE_CACHE_SLOTS 8192
+typedef struct {char fen[128];int skill,nodes,depth,count,actions[4];} DCEngineCacheEntry;
+static __thread DCEngineCacheEntry* dc_engine_cache=NULL;
+static __thread uint64_t dc_engine_cache_rng=UINT64_C(0x9e3779b97f4a7c15);
+static __thread unsigned long dc_engine_cache_hits=0,dc_engine_cache_queries=0;
+
 static double dc_engine_clock(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
@@ -182,11 +191,31 @@ static int dc_engine_action_at_skill(const DCBoard* board,int skill) {
     DCMove moves[DC_MAX_MOVES];int count=dc_moves(board,board->turn,moves);
     for(int i=0;i<count;i++)if(board->cells[moves[i].to]==-board->turn*DC_KING)
         return dc_action(moves[i],board->turn);
-    if(!dc_engine_start(skill)){dc_engine_close();return -1;}
     char fen[128],command[256],line[8192],move[16];dc_engine_fen(board,fen);
     int nodes=dc_engine_number("DARKCHESS_ENGINE_NODES",64,4096);
     int depth=dc_engine_number("DARKCHESS_ENGINE_DEPTH",1,8);
     assert(nodes>0&&depth>0);
+    DCEngineCacheEntry* entry=NULL;
+    dc_engine_cache_queries++;
+    if(dc_engine_number("DARKCHESS_ENGINE_CACHE",0,1)) {
+        if(!dc_engine_cache)dc_engine_cache=(DCEngineCacheEntry*)calloc(DC_ENGINE_CACHE_SLOTS,sizeof(DCEngineCacheEntry));
+        assert(dc_engine_cache);
+        uint64_t hash=UINT64_C(14695981039346656037);
+        for(const char* p=fen;*p;p++){hash^=(unsigned char)*p;hash*=UINT64_C(1099511628211);}
+        entry=&dc_engine_cache[hash%DC_ENGINE_CACHE_SLOTS];
+        if(strcmp(entry->fen,fen)||entry->skill!=skill||entry->nodes!=nodes||entry->depth!=depth) {
+            memset(entry,0,sizeof(*entry));strcpy(entry->fen,fen);
+            entry->skill=skill;entry->nodes=nodes;entry->depth=depth;
+        }
+        if(entry->count==4) {
+            int action=entry->actions[dc_random(&dc_engine_cache_rng)%4];
+            for(int i=0;i<count;i++)if(dc_action(moves[i],board->turn)==action) {
+                dc_engine_cache_hits++;return action;
+            }
+            entry->count=0;
+        }
+    }
+    if(!dc_engine_start(skill)){dc_engine_close();return -1;}
     snprintf(command,sizeof(command),"position fen %s\ngo depth %d nodes %d\n",fen,depth,nodes);
     if(!dc_engine_send(command)){dc_engine_close();return -1;}
     double deadline=dc_engine_clock()+.25;
@@ -196,7 +225,11 @@ static int dc_engine_action_at_skill(const DCBoard* board,int skill) {
         if(!strcmp(move,"0000")||!strcmp(move,"(none)"))return -2;
         for(int i=0;i<count;i++) {
             char uci[6];dc_uci(moves[i],uci);
-            if(!strcmp(uci,move))return dc_action(moves[i],board->turn);
+            if(!strcmp(uci,move)) {
+                int action=dc_action(moves[i],board->turn);
+                if(entry&&entry->count<4)entry->actions[entry->count++]=action;
+                return action;
+            }
         }
         dc_engine_close();return -1;
     }
@@ -205,6 +238,7 @@ static int dc_engine_action(const DCBoard* board) {
     return dc_engine_action_at_skill(board,dc_engine_number("DARKCHESS_ENGINE_SKILL",0,20));
 }
 #else
+static unsigned long dc_engine_cache_hits=0;
 static double dc_engine_clock(void){return 0;}
 static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neural_fallback){(void)share;(void)advice;(void)skill;(void)neural_fallback;return 0;}
 static void dc_engine_close(void){}

@@ -26,10 +26,21 @@ def configuration(arguments):
 
 
 def main():
-    args=sys.argv[1:];settings=configuration(args)
+    args=sys.argv[1:]
+    callback=next(a.split('=',1)[1] for a in args if a.startswith('--selfplay.checkpoint_callback_state='))
+    worker=Path(callback).resolve()
+    state=json.loads((worker.parents[1]/'registry.json').read_text())
+    # Also guards already-running managers that were started before a user
+    # disabled a PPO slot. Offline pretraining never invokes this launcher.
+    if 'ppo_enabled_workers' in state and worker.name not in state['ppo_enabled_workers']:
+        (worker/'STOP').write_text('PPO paused by user; offline pretraining remains separate.\n')
+        print(json.dumps(dict(event='ppo_disabled',worker=worker.name)),flush=True)
+        return
+    settings=configuration(args)
     environment=dict(os.environ,DARKCHESS_ENGINE=settings['engine'],
         DARKCHESS_ENGINE_NODES=str(settings['nodes']),DARKCHESS_ENGINE_DEPTH=str(settings['depth']),
         DARKCHESS_ENGINE_SKILL=str(settings['skill']))
+    environment['DARKCHESS_ENGINE_CACHE']=str(int(settings.get('cache_positions',False)))
     if settings.get('curriculum_file'):
         environment['DARKCHESS_ENGINE_CURRICULUM_FILE']=settings['curriculum_file']
     args+=['--env.random_opponent_percent='+str(settings['share']),'--env.bot_policy=3',
@@ -38,8 +49,10 @@ def main():
            '--env.engine_neural_fallback='+str(int(bool(settings.get('foundation'))))]
     if settings.get('cycle_enabled') and settings.get('foundation'):
         args+=['--vec.num_policies=10','--vec.engine_sparring_share='+str(settings['share'])]
+        args+=['--vec.engine_opening_share='+str(settings.get('opening_share',0))]
     print(json.dumps(dict(event='fixed_engine_curriculum',opponent=settings['id'],
-        game_share=settings['share'],depth=settings['depth'],nodes=settings['nodes'],skill=settings['skill'],
+        game_share=settings['share'],opening_share=settings.get('opening_share',0),
+        depth=settings['depth'],nodes=settings['nodes'],skill=settings['skill'],
         engine_move_probability=settings['move_probability'],fallback=settings.get('fallback','native fog tactical bot'),
         information='full board for engine; native fog observations for learner')),flush=True)
     callback=next(a.split('=',1)[1] for a in args if a.startswith('--selfplay.checkpoint_callback_state='))

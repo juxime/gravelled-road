@@ -1151,7 +1151,10 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         if (dict_get(vk, "league_layout")) {
             float sparring_share=dict_get(vk,"engine_sparring_share");
             int sparring=sparring_share>0?(int)roundf(sparring_share*env_count):0;
+            float opening_share=dict_get(vk,"engine_opening_share");
+            int opening=(int)roundf(opening_share*env_count);
             assert(frozen_start==0 && env_count>=16 && sparring_share>=0 && sparring_share<=.2f);
+            assert(opening_share>=0 && opening_share<=sparring_share && opening<=sparring);
             assert(vec->num_policies==(sparring?10:9));
             int neural_count=env_count-sparring;
             for (int e = 0; e < env_count; e++) {
@@ -1163,6 +1166,7 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
                 eptr->agents[1].policy = e>=neural_count?9:(e < half ? 1
                     : 2 + (e - half) * 7 / (neural_count - half));
                 if(sparring)eptr->fixed_sparring_mode=e>=neural_count?1:-1;
+                if(opening)eptr->engine_opening_moves=e>=env_count-opening?5:0;
             }
         }
 #endif

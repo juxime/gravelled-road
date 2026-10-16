@@ -25,6 +25,8 @@ struct Log {
     float safety_removed;
     float engine_moves,engine_seconds,engine_errors,engine_terminals;
     float engine_episodes,engine_wins;
+    float opening_episodes,opening_wins,opening_steps,mixed_steps;
+    float engine_cache_hits;
 };
 
 struct Env {
@@ -41,6 +43,7 @@ struct Env {
     float engine_move_probability;
     int visible_king_safety;
     int engine_skill,engine_neural_fallback,fixed_sparring_mode;
+    int engine_opening_moves,opponent_moves;
 };
 
 static void dc_write_observations(Env* env) {
@@ -72,6 +75,7 @@ static void dc_write_observations(Env* env) {
 
 static void dc_new_episode(Env* env) {
     dc_reset(&env->game);
+    env->opponent_moves=0;
     if(env->bot_policy==3)
         dc_engine_curriculum(&env->random_opponent_percent,&env->engine_move_probability,
             &env->engine_skill,&env->engine_neural_fallback);
@@ -102,6 +106,8 @@ void puf_init(Env* env, Dict* kwargs) {
     env->num_agents = (int)dict_get(kwargs, "num_agents");
     env->num_bots = (int)dict_get(kwargs, "num_bots");
     env->fixed_sparring_mode=0;
+    env->engine_opening_moves=(int)dict_get(kwargs,"engine_opening_moves");
+    assert(env->engine_opening_moves>=0);
     env->engine_skill=(int)dict_get(kwargs,"engine_skill");
     env->engine_neural_fallback=(int)dict_get(kwargs,"engine_neural_fallback");
     env->bot_policy = (int)dict_get(kwargs, "bot_policy");
@@ -133,10 +139,18 @@ void puf_set_bot_policy(Env* env, int bot_policy) {
 }
 
 static int dc_bot_action(Env* env) {
-    if(env->bot_policy==3&&(env->engine_move_probability>=1||
-            (double)(dc_random(&env->random_state)>>11)*0x1.0p-53<env->engine_move_probability)) {
+    // An opening opponent uses exactly its first N turns, independently of
+    // White/Black or PPO horizon boundaries. The neural RNN still sees all plies.
+    int opening=env->engine_opening_moves>0;
+    int ask_engine=env->bot_policy==3&&(opening ? env->opponent_moves<env->engine_opening_moves
+        : (env->engine_move_probability>=1||
+           (double)(dc_random(&env->random_state)>>11)*0x1.0p-53<env->engine_move_probability));
+    env->opponent_moves++;
+    if(env->bot_policy==3&&ask_engine) {
         double began=dc_engine_clock();
+        unsigned long hits=dc_engine_cache_hits;
         int action=dc_engine_action_at_skill(&env->game.board,env->engine_skill);
+        env->log.engine_cache_hits+=(float)(dc_engine_cache_hits-hits);
         env->log.engine_moves++;env->log.engine_seconds+=(float)(dc_engine_clock()-began);
         if(action>=0)return action;
         env->log.engine_errors+=action==-1;env->log.engine_terminals+=action==-2;
@@ -144,7 +158,7 @@ static int dc_bot_action(Env* env) {
         // through the native referee using the configured fog-only fallback.
     }
     if(env->bot_policy==3&&env->engine_neural_fallback) {
-        // This action comes from the dedicated frozen baseline GPU policy. Its
+        // This action comes from the dedicated frozen fog GPU policy. Its
         // recurrent state observes every ply, including Stockfish overrides.
         float raw=env->agents[1].actions[0];
         return isfinite(raw)&&raw>=0&&raw<DC_ACTIONS&&raw==floorf(raw)?(int)raw:-1;
@@ -196,6 +210,10 @@ void puf_step(Env* env) {
     }
     env->boundary_reached = 0;
     int mover = env->agent_color[0] == board->turn ? 0 : 1;
+    if(env->num_bots&&env->bot_policy==3) {
+        if(env->engine_opening_moves)env->log.opening_steps++;
+        else env->log.mixed_steps++;
+    }
     if(env->agent_color[0]==1) {
         env->log.white_steps++; env->log.white_active_steps+=mover==0;
     } else {
@@ -218,6 +236,9 @@ void puf_step(Env* env) {
         int result = board->winner * env->agent_color[0];
         if(env->num_bots&&env->bot_policy==3) {
             env->log.engine_episodes++;env->log.engine_wins+=result>0;
+            if(env->engine_opening_moves) {
+                env->log.opening_episodes++;env->log.opening_wins+=result>0;
+            }
         }
         env->log.perf += (result + 1) * 0.5f;
         env->log.score += result;
@@ -260,8 +281,14 @@ void puf_log(Log* log, Dict* out) {
     dict_set(out,"safety_removed_per_game",log->safety_removed);
     dict_set(out,"engine_win_rate",log->engine_episodes?log->engine_wins/log->engine_episodes:0);
     dict_set(out,"engine_episode_fraction",episodes?log->engine_episodes/episodes:0);
+    dict_set(out,"opening_engine_win_rate",log->opening_episodes?log->opening_wins/log->opening_episodes:0);
+    float mixed=log->engine_episodes-log->opening_episodes;
+    dict_set(out,"mixed_engine_win_rate",mixed?(log->engine_wins-log->opening_wins)/mixed:0);
+    dict_set(out,"opening_transition_fraction",steps?log->opening_steps/steps:0);
+    dict_set(out,"mixed_transition_fraction",steps?log->mixed_steps/steps:0);
     dict_set(out,"engine_milliseconds_per_move",log->engine_moves?1000*log->engine_seconds/log->engine_moves:0);
     dict_set(out,"engine_errors_per_move",log->engine_moves?log->engine_errors/log->engine_moves:0);
+    dict_set(out,"engine_cache_hit_rate",log->engine_moves?log->engine_cache_hits/log->engine_moves:0);
     dict_set(out,"engine_native_terminals_per_move",log->engine_moves?log->engine_terminals/log->engine_moves:0);
 }
 
