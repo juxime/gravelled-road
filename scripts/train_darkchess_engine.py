@@ -50,6 +50,7 @@ def main():
     if settings.get('cycle_enabled') and settings.get('foundation'):
         args+=['--vec.num_policies=10','--vec.engine_sparring_share='+str(settings['share'])]
         args+=['--vec.engine_opening_share='+str(settings.get('opening_share',0))]
+        args+=['--vec.engine_opening_moves='+str(settings.get('opening_moves',5))]
     print(json.dumps(dict(event='fixed_engine_curriculum',opponent=settings['id'],
         game_share=settings['share'],opening_share=settings.get('opening_share',0),
         depth=settings['depth'],nodes=settings['nodes'],skill=settings['skill'],

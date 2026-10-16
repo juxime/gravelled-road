@@ -178,7 +178,7 @@ static void test_hybrid_sparring_layout_and_recurrent_carry() {
         {"env.engine_move_probability","0"},{"env.engine_neural_fallback","1"},
         {"env.random_opponent_percent","0.2"},
         {"selfplay.enabled","0"},{"vec.num_policies","10"},{"vec.hist_policy_percent","1"},
-        {"vec.league_layout","1"},{"vec.engine_sparring_share","0.2"},{"vec.engine_opening_share","0.1"},
+        {"vec.league_layout","1"},{"vec.engine_sparring_share","0.2"},{"vec.engine_opening_share","0.1"},{"vec.engine_opening_moves","7"},
         {"vec.total_agents","512"},{"vec.num_buffers","2"},{"vec.num_threads","2"},
         {"vec.hist_policy_hidden_size","64"},{"vec.hist_policy_num_layers","1"},
         {"policy.hidden_size","64"},{"policy.num_layers","1"},
@@ -193,7 +193,7 @@ static void test_hybrid_sparring_layout_and_recurrent_carry() {
     for(int e=0;e<p->vec->size;e++) {
         Env* env=&p->vec->envs[e];
         bool sparring=env->agents[1].policy==9;
-        opening_count+=env->engine_opening_moves==5;
+        opening_count+=env->engine_opening_moves==7;
         neural_count+=!sparring;
         for(int episode=0;episode<4;episode++) {
             puf_reset(env);

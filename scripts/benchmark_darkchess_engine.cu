@@ -11,6 +11,7 @@ int main(int argc,char** argv) {
     const int games=number(argv[2],2,4096),seed=number(argv[3],1,2000000000),bot=number(argv[4],2,3);
     assert(games%2==0);
     const int batch=games<32?games:32;
+    const int opening_moves=dc_engine_number("DARKCHESS_ENGINE_OPENING_MOVES",0,DC_MAX_PLIES);
     DCGpuPolicy policy(argv[1],512,4,batch);
     std::unique_ptr<DCGpuPolicy> foundation;
     if(argc==6)foundation.reset(new DCGpuPolicy(argv[5],512,4,batch));
@@ -31,6 +32,7 @@ int main(int argc,char** argv) {
             const char* skill=getenv("DARKCHESS_ENGINE_SKILL");
             dict_set(&args,"engine_skill",skill?atoi(skill):0);
             dict_set(&args,"engine_neural_fallback",foundation?1:0);
+            dict_set(&args,"engine_opening_moves",opening_moves);
             dict_set(&args,"max_plies",10000);dict_set(&args,"seed",seed);puf_init(&l.env,&args);dict_clear(&args);
             for(int s=0;s<2;s++) {
                 l.env.agents[s].observations=l.obs[s];l.env.agents[s].actions=&l.actions[s];
@@ -67,10 +69,10 @@ int main(int argc,char** argv) {
         assert(!remaining);
     }
     double elapsed=std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count();
-    printf("{\"games\":%d,\"bot_policy\":%d,\"wins\":%d,\"draws\":%d,\"losses\":%d,"
+    printf("{\"games\":%d,\"bot_policy\":%d,\"opening_moves\":%d,\"wins\":%d,\"draws\":%d,\"losses\":%d,"
         "\"white\":[%d,%d,%d],\"black\":[%d,%d,%d],\"plies\":%ld,\"elapsed_seconds\":%.6f,"
         "\"engine_calls\":%.0f,\"engine_seconds\":%.6f,\"engine_errors\":%.0f,\"engine_native_terminals\":%.0f,\"invalids\":%.0f}\n",
-        games,bot,outcomes[0][2]+outcomes[1][2],outcomes[0][1]+outcomes[1][1],outcomes[0][0]+outcomes[1][0],
+        games,bot,opening_moves,outcomes[0][2]+outcomes[1][2],outcomes[0][1]+outcomes[1][1],outcomes[0][0]+outcomes[1][0],
         outcomes[0][2],outcomes[0][1],outcomes[0][0],outcomes[1][2],outcomes[1][1],outcomes[1][0],plies,elapsed,calls,engine_seconds,errors,terminals,invalids);
     dc_engine_close();
 }

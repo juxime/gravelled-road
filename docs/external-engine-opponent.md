@@ -10,6 +10,15 @@ remain intact, including archived baseline and branching bots. Both engine
 variants share one extra GPU policy slot; its frozen RNN observes every ply.
 The shared controller refreshes that slot on each reconstruction promotion.
 
+The opening opponent also has its own adaptive ladder: 5, 7, 9, ... Stockfish
+turns. Each increase requires at least 90% actual wins in a 128-game probe and
+an independent 512-game confirmation, both balanced by color against the same
+frozen fallback and exact prefix length. Mixed-partner or neural-pool wins do
+not qualify it. Stale confirmations cannot advance a newer prefix or opponent.
+The six-field curriculum file hot-loads the new length on new games; ordinary
+mixed lanes retain their probabilistic advice. After the initial native upgrade,
+length changes preserve the running PPO optimizer and recurrent sequences.
+
 An optional bounded per-thread cache stores four shallow-engine samples for
 each exact FEN, with skill, node budget and depth included in the key. Native
 legality is checked again on hits. It is enabled only for PPO; pretraining and

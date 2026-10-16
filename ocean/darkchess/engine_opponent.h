@@ -41,33 +41,36 @@ static double dc_engine_clock(void) {
 
 // Reload once per second per environment thread, then apply only on new games.
 // The shared controller atomically replaces this tiny, non-secret settings file.
-static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neural_fallback) {
+static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neural_fallback,int* opening_moves) {
     static __thread double checked=-2;
     static __thread int valid=0;
     static __thread float cached_share=0,cached_advice=0;
-    static __thread int cached_skill=-1,cached_fallback=0;
+    static __thread int cached_skill=-1,cached_fallback=0,cached_opening=0;
     const char* path=getenv("DARKCHESS_ENGINE_CURRICULUM_FILE");
     if(!path||!*path)return 0;
     double now=dc_engine_clock();
     if(now-checked>=1) {
         checked=now;FILE* file=fopen(path,"r");
         if(file) {
-            int level,next_skill=-1,next_fallback=0;float next_share,next_advice;
+            int level,next_skill=-1,next_fallback=0,next_opening=0;float next_share,next_advice;
             char line[256];
-            int fields=fgets(line,sizeof(line),file)?sscanf(line,"%d %f %f %d %d",&level,&next_share,&next_advice,&next_skill,&next_fallback):0;
-            if((fields==3||fields==5)&&level>=0
+            int fields=fgets(line,sizeof(line),file)?sscanf(line,"%d %f %f %d %d %d",&level,&next_share,&next_advice,&next_skill,&next_fallback,&next_opening):0;
+            if((fields==3||fields==5||fields==6)&&level>=0
                     &&next_skill>=-1&&next_skill<=20&&(next_fallback==0||next_fallback==1)
+                    &&(fields<6||(next_opening>0&&next_opening<=DC_MAX_PLIES))
                     &&isfinite(next_share)&&next_share>=0&&next_share<=.2f
                     &&isfinite(next_advice)&&next_advice>=0&&next_advice<=1) {
                 cached_share=next_share;cached_advice=next_advice;
-                cached_skill=next_skill;cached_fallback=next_fallback;valid=1;
+                cached_skill=next_skill;cached_fallback=next_fallback;cached_opening=next_opening;valid=1;
             }
             fclose(file);
         }
     }
     if(valid){*share=cached_share;*advice=cached_advice;
         if(cached_skill>=0)*skill=cached_skill;
-        *neural_fallback=cached_fallback;}
+        *neural_fallback=cached_fallback;
+        // A zero prefix identifies a mixed or ordinary frozen-pool lane.
+        if(*opening_moves>0&&cached_opening>0)*opening_moves=cached_opening;}
     return valid;
 }
 
@@ -240,7 +243,7 @@ static int dc_engine_action(const DCBoard* board) {
 #else
 static unsigned long dc_engine_cache_hits=0;
 static double dc_engine_clock(void){return 0;}
-static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neural_fallback){(void)share;(void)advice;(void)skill;(void)neural_fallback;return 0;}
+static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neural_fallback,int* opening_moves){(void)share;(void)advice;(void)skill;(void)neural_fallback;(void)opening_moves;return 0;}
 static void dc_engine_close(void){}
 static int dc_engine_action_at_skill(const DCBoard* board,int skill){(void)board;(void)skill;return -1;}
 static int dc_engine_action(const DCBoard* board){(void)board;return -1;}

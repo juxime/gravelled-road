@@ -25,7 +25,7 @@ struct Log {
     float safety_removed;
     float engine_moves,engine_seconds,engine_errors,engine_terminals;
     float engine_episodes,engine_wins;
-    float opening_episodes,opening_wins,opening_steps,mixed_steps;
+    float opening_episodes,opening_wins,opening_steps,mixed_steps,opening_prefix_sum;
     float engine_cache_hits;
 };
 
@@ -78,7 +78,7 @@ static void dc_new_episode(Env* env) {
     env->opponent_moves=0;
     if(env->bot_policy==3)
         dc_engine_curriculum(&env->random_opponent_percent,&env->engine_move_probability,
-            &env->engine_skill,&env->engine_neural_fallback);
+            &env->engine_skill,&env->engine_neural_fallback,&env->engine_opening_moves);
     // Alternate randomly by episode, including historical-opponent games.
     uint64_t color_draw=dc_random(&env->random_state);
     // Preserve the original RNG path exactly for the default 50/50 curriculum.
@@ -238,6 +238,7 @@ void puf_step(Env* env) {
             env->log.engine_episodes++;env->log.engine_wins+=result>0;
             if(env->engine_opening_moves) {
                 env->log.opening_episodes++;env->log.opening_wins+=result>0;
+                env->log.opening_prefix_sum+=env->engine_opening_moves;
             }
         }
         env->log.perf += (result + 1) * 0.5f;
@@ -282,6 +283,7 @@ void puf_log(Log* log, Dict* out) {
     dict_set(out,"engine_win_rate",log->engine_episodes?log->engine_wins/log->engine_episodes:0);
     dict_set(out,"engine_episode_fraction",episodes?log->engine_episodes/episodes:0);
     dict_set(out,"opening_engine_win_rate",log->opening_episodes?log->opening_wins/log->opening_episodes:0);
+    dict_set(out,"opening_stockfish_moves",log->opening_episodes?log->opening_prefix_sum/log->opening_episodes:0);
     float mixed=log->engine_episodes-log->opening_episodes;
     dict_set(out,"mixed_engine_win_rate",mixed?(log->engine_wins-log->opening_wins)/mixed:0);
     dict_set(out,"opening_transition_fraction",steps?log->opening_steps/steps:0);
