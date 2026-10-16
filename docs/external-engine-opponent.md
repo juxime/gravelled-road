@@ -1,5 +1,58 @@
 # Cheap fixed engine opponent
 
+## Isolated Misty benchmark, 2026-10-16
+
+Branch `codex/misty-opponent-benchmark` adds a fog-only IPC opponent, a separate
+Rust-accelerated Misty worker, compatibility checks, an independent collector,
+and an exporter compatible with the existing recurrent imitation trainer.
+Reproduce with `scripts/build_misty_experiment.sh`, then
+`scripts/run_misty_benchmarks.py --help`. No production pool was changed by this experiment.
+Raw results and input hashes are in `logs/misty_benchmark_20261016/summary.json`.
+
+Misty commit `5ba2c31e52868ba79e34e3eb2e042e14847ab4a9`, profile v1.6,
+Rust beliefs and Rust search enabled, one CPU thread, belief cap 100,000.
+The existing Stockfish 8 depth-1 leaf engine was used. No sampled decision hit
+the belief cap. Tests covered 2,008 positions / 4,016 perspectives: visibility,
+legal masks and observation encoding matched. Terminal rules differ: Misty
+search assumes king capture; our native referee retains immediate king-exposure
+losses. The adapter does not make its search rules identical.
+
+Measured synchronous end-to-end move latency (32 decisions per budget), with
+only one of 1,024 game lanes using Misty:
+
+| Search budget | Mean / p95 move seconds | PPO environment steps/s | CPU use |
+| --- | --- | --- | --- |
+| 0.1 s | 0.287 / 1.417 | 5,088 | 200% |
+| 0.5 s | 1.102 / 5.724 | 1,685 | 217% |
+| 1 s | 1.830 / 7.343 | 1,054 | 197% |
+| 5 s | 5.997 / 15.236 | 334 | 197% |
+
+CPU percentages count all owned processes, relative to one logical CPU.
+Budgets are not hard end-to-end limits. Frozen controls reached about 18,155
+environment steps/s. Current Stockfish sparring (15% games, 40% engine advice)
+reached 15,880, with mean / p95 opponent callback 0.107 / 0.268 ms. Pure shallow
+Stockfish reached 6,031, with 0.220 / 0.299 ms callbacks. Frozen GPU inference
+amortized 5.8 microseconds per move at batch 512 (separate FP32 reference);
+PPO throughput was measured with the actual BF16 trainer.
+
+Independent Misty collectors left ordinary PPO at 19,896–20,502 steps/s versus
+20,477 for matched controls, a measured 0–2.8% change. PPO completed updates
+while requests were outstanding. This demonstrates nonblocking offline data
+collection, not asynchronous PPO ingestion. Only 4–17 teacher moves were
+collected per short concurrent trial, so stronger latency or strength claims
+would require longer games.
+
+The offline pilot exported 172 labels in 15 whole-game sequences, with 135
+training and 37 validation labels. Recurrent observations include intervening
+opponent plies. Private board targets are recorded by the native collector,
+never sent to Misty or the policy. The existing student successfully ran a
+supervised forward/backward pass, including reconstruction gradients through
+the shared recurrent layers. No live weights were updated by the pilot.
+
+Bulk synchronous Misty is too expensive. Batched frozen bots are cheapest;
+shallow Stockfish is the practical stronger live opponent. A low-budget,
+independent Misty collector is feasible for limited offline experiments.
+
 The optional `bot_policy=3` opponent mixes a persistent CPU Stockfish 8 engine
 with the existing fog-only tactical bot. Stockfish may see the complete board;
 the recurrent learner still receives exactly its native fog observations.

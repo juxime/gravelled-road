@@ -1166,6 +1166,15 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
             }
         }
 #endif
+#ifdef PUFFER_DARKCHESS
+        int misty_lanes=(int)dict_get(vk,"misty_lanes");
+        assert(misty_lanes>=0&&misty_lanes<env_count);
+        if(misty_lanes)for(int e=0;e<env_count;e++) {
+            Env* env=&vec->envs[env_start+e];
+            env->fixed_sparring_mode=e>=env_count-misty_lanes?1:-1;
+            if(env->fixed_sparring_mode>0)env->bot_policy=4;
+        }
+#endif
         int* counts = (int*)calloc(vec->num_policies, sizeof(int));
         for (int e = 0; e < env_count; e++) {
             Env* eptr = &vec->envs[env_start + e];

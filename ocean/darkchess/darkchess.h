@@ -6,6 +6,8 @@
 #include "reconstruction.h"
 #include "visible_safety.h"
 #include "engine_opponent.h"
+#include <pthread.h>
+#include "misty_opponent.h"
 
 typedef float obs_t;
 #define PUF_HAS_BOT_POLICY
@@ -41,6 +43,7 @@ struct Env {
     float engine_move_probability;
     int visible_king_safety;
     int engine_skill,engine_neural_fallback,fixed_sparring_mode;
+    DCMistyState misty;
 };
 
 static void dc_write_observations(Env* env) {
@@ -72,6 +75,7 @@ static void dc_write_observations(Env* env) {
 
 static void dc_new_episode(Env* env) {
     dc_reset(&env->game);
+    env->misty.episode++;env->misty.own_ply=-1;
     if(env->bot_policy==3)
         dc_engine_curriculum(&env->random_opponent_percent,&env->engine_move_probability,
             &env->engine_skill,&env->engine_neural_fallback);
@@ -121,18 +125,19 @@ void puf_init(Env* env, Dict* kwargs) {
     assert((env->num_agents == 2 && env->num_bots == 0)
         || (env->num_agents == 1 && env->num_bots == 1));
     assert(env->max_plies > 0 && env->max_plies <= DC_MAX_PLIES);
-    assert(env->bot_policy >= 1 && env->bot_policy <= 3);
+    assert(env->bot_policy >= 1 && env->bot_policy <= 4);
     env->random_state = ((uint64_t)(unsigned int)dict_get(kwargs, "seed") << 32) | env->rng;
     env->agents[0].policy = 0;
     env->agents[1].policy = 1;
 }
 
 void puf_set_bot_policy(Env* env, int bot_policy) {
-    assert(bot_policy >= 1 && bot_policy <= 3);
+    assert(bot_policy >= 1 && bot_policy <= 4);
     env->bot_policy = bot_policy;
 }
 
-static int dc_bot_action(Env* env) {
+static int dc_bot_action_impl(Env* env) {
+    if(env->bot_policy==4)return dc_misty_action(&env->game.board,&env->misty,env);
     if(env->bot_policy==3&&(env->engine_move_probability>=1||
             (double)(dc_random(&env->random_state)>>11)*0x1.0p-53<env->engine_move_probability)) {
         double began=dc_engine_clock();
@@ -188,6 +193,13 @@ static int dc_bot_action(Env* env) {
     return dc_action(moves[chosen], color);
 }
 
+static int dc_bot_action(Env* env) {
+    double start=dc_engine_clock();
+    int action=dc_bot_action_impl(env);
+    dc_opponent_latency(env->bot_policy,dc_engine_clock()-start);
+    return action;
+}
+
 void puf_step(Env* env) {
     DCBoard* board = &env->game.board;
     for (int i = 0; i < env->num_agents; i++) {
@@ -213,6 +225,10 @@ void puf_step(Env* env) {
         board->done = 1;
         board->winner = -board->turn;
         env->log.invalids += 1;
+    }
+    if(!board->done&&env->num_bots&&env->bot_policy==4&&mover==1) {
+        env->misty.own_ply=board->ply;
+        dc_view(board,env->agent_color[1],env->misty.own_view);
     }
     if (board->done) {
         int result = board->winner * env->agent_color[0];

@@ -1,0 +1,18 @@
+{
+  "upstream": "https://github.com/brianhliou/misty",
+  "upstream_commit": "5ba2c31e52868ba79e34e3eb2e042e14847ab4a9",
+  "profile": "v1.6",
+  "search_budgets_seconds": [0.1, 0.5, 1.0, 5.0],
+  "require_rust": true,
+  "rust_belief_cap": 100000,
+  "rayon_threads": 1,
+  "stockfish_leaf_engine": "existing pinned Stockfish 8, depth 1, one thread",
+  "ppo_total_agents": 2048,
+  "ppo_horizon": 64,
+  "ppo_minibatch_size": 8192,
+  "synchronous_misty_lanes": 1,
+  "async_collector_workers": 1,
+  "async_seconds": 22,
+  "seed": 73,
+  "production_pool_mutation": false
+}
