@@ -129,7 +129,8 @@ def check(folder,worker,state,weights):
         seed=seed,status='not_qualified')
     try:
         cadence=settings.get('pure_probe_every_checks',0)
-        if cadence and worker['checks']%cadence==0:
+        previous=settings.get('pure_evaluations',{}).get(worker['method'],{})
+        if cadence and (not previous or worker['checks']-previous.get('checks',0)>=cadence):
             pure={**settings,'move_probability':1,'foundation':None}
             result['pure_stockfish']=evaluate(pure,weights,settings.get('pure_probe_games',128),seed+2000003)
         probe=evaluate(settings,weights,settings['probe_games'],seed)
@@ -160,6 +161,7 @@ def check(folder,worker,state,weights):
         if result.get('pure_stockfish'):
             active.setdefault('pure_evaluations',{})[worker['method']]={
                 **result['pure_stockfish'],'at':result['at'],'steps':worker['total_steps'],
+                'checks':worker['checks'],
                 'depth':settings['depth'],'nodes':settings['nodes'],'skill':settings['skill']}
         current['updated_at']=league.now()
         atomic_json(folder/'registry.json',current)
