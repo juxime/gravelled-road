@@ -58,7 +58,7 @@ static int dc_engine_curriculum(float* share,float* advice,int* skill,int* neura
             if((fields==3||fields==5||fields==6)&&level>=0
                     &&next_skill>=-1&&next_skill<=20&&(next_fallback==0||next_fallback==1)
                     &&(fields<6||(next_opening>0&&next_opening<=DC_MAX_PLIES))
-                    &&isfinite(next_share)&&next_share>=0&&next_share<=.2f
+                    &&isfinite(next_share)&&next_share>=0&&next_share<=.25f
                     &&isfinite(next_advice)&&next_advice>=0&&next_advice<=1) {
                 cached_share=next_share;cached_advice=next_advice;
                 cached_skill=next_skill;cached_fallback=next_fallback;cached_opening=next_opening;valid=1;

@@ -17,7 +17,7 @@ def configuration(arguments):
     if callback is None:raise ValueError('Engine curriculum requires a shared worker checkpoint state')
     state=Path(callback).resolve().parents[1]
     settings=json.loads((state/'registry.json').read_text())['engine_opponent']
-    if not 0<=settings['share']<=.2:raise ValueError('Engine share must be in [0, .2]')
+    if not 0<=settings['share']<=.25:raise ValueError('Engine share must be in [0, .25]')
     if not 0<=settings['move_probability']<=1:raise ValueError('Invalid engine move probability')
     for key in ('engine','trainer'):
         if hashlib.sha256(Path(settings[key]).read_bytes()).hexdigest()!=settings[key+'_sha256']:

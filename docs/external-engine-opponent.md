@@ -2,10 +2,12 @@
 
 Current reconstruction-only configuration (2026-10-16): baseline PPO is paused,
 while the independent fresh-data reconstruction pretrainer continues. Recurrent
-PPO uses 80% frozen-pool lanes, 10% mixed Stockfish/frozen-reconstruction lanes,
-and 10% lanes where the opponent's first five turns use Stockfish, then the
+PPO uses 75% frozen-pool lanes, 15% mixed Stockfish/frozen-reconstruction lanes
+(40% Stockfish moves at the current mixed difficulty), and 10% lanes where the
+opponent's first N turns use Stockfish, then the
 same frozen reconstruction bot takes over. With 1,024 games, rounding gives
-819 / 103 / 102 lanes. The eight neural opponents and their relative weights
+768 / 154 / 102 lanes. N follows the adaptive ladder below (currently 11).
+The eight neural opponents and their relative weights
 remain intact, including archived baseline and branching bots. Both engine
 variants share one extra GPU policy slot; its frozen RNN observes every ply.
 The shared controller refreshes that slot on each reconstruction promotion.

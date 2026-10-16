@@ -1155,7 +1155,7 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
             int opening=(int)roundf(opening_share*env_count);
             int opening_moves=(int)dict_get(vk,"engine_opening_moves");
             assert(!opening||(opening_moves>0&&opening_moves<=DC_MAX_PLIES));
-            assert(frozen_start==0 && env_count>=16 && sparring_share>=0 && sparring_share<=.2f);
+            assert(frozen_start==0 && env_count>=16 && sparring_share>=0 && sparring_share<=.25f);
             assert(opening_share>=0 && opening_share<=sparring_share && opening<=sparring);
             assert(vec->num_policies==(sparring?10:9));
             int neural_count=env_count-sparring;
