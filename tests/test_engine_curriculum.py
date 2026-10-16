@@ -18,6 +18,49 @@ def report(games,wins):
 
 
 class EngineCurriculumTests(unittest.TestCase):
+    def test_opening_requires_its_own_probe_and_independent_confirmation(self):
+        opening_report=lambda games,wins:{**report(games,wins),'opening_moves':5}
+        settings=dict(opening_adaptive=True,opening_share=.1,opening_moves=5,
+            foundation={'id':'r1'},move_probability=.4)
+        with patch.object(curriculum,'evaluate',side_effect=[opening_report(128,116),opening_report(512,462)]) as evaluate:
+            result=curriculum.qualify_opening(settings,{},Path('/weights.bin'),73)
+        self.assertEqual(result['status'],'qualified')
+        first,second=evaluate.call_args_list
+        self.assertEqual(first.args[0]['evaluation_opening_moves'],5)
+        self.assertEqual(first.args[0]['move_probability'],0)
+        self.assertEqual(first.args[0]['foundation'],{'id':'r1'})
+        self.assertNotEqual(first.args[-1],second.args[-1])
+        for scores in ([opening_report(128,115)], [opening_report(128,116),opening_report(512,460)]):
+            with patch.object(curriculum,'evaluate',side_effect=scores) as evaluate:
+                result=curriculum.qualify_opening(settings,{},Path('/weights.bin'),73)
+            self.assertEqual(result['status'],'not_qualified')
+            self.assertEqual(evaluate.call_count,len(scores))
+
+    def test_opening_advances_by_two_once_and_rejects_obsolete_frozen_bot(self):
+        settings=dict(opening_moves=5,opening_level=0,opening_increment=2,foundation={'id':'r1'})
+        state=dict(engine_opponent=copy.deepcopy(settings));worker=dict(method='reconstruction',total_steps=100)
+        result=dict(sha256='hash',at='now',opening=dict(status='qualified',moves=5))
+        curriculum.advance_opening(state,settings,result,worker,Path('/report.json'))
+        self.assertEqual(state['engine_opponent']['opening_moves'],7)
+        self.assertEqual(state['engine_opponent']['opening_level'],1)
+        self.assertEqual(result['opening']['status'],'advanced')
+        stale=dict(sha256='hash',at='now',opening=dict(status='qualified',moves=5))
+        curriculum.advance_opening(state,settings,stale,worker,Path('/report.json'))
+        self.assertEqual(stale['opening']['status'],'difficulty_already_changed')
+
+        self.assertEqual(len(state['engine_opponent']['opening_history']),1)
+        current=copy.deepcopy(settings);current['foundation']={'id':'r2'}
+        state=dict(engine_opponent=current)
+        stale['opening']['status']='qualified'
+        curriculum.advance_opening(state,settings,stale,worker,Path('/report.json'))
+        self.assertEqual(state['engine_opponent']['opening_moves'],5)
+        self.assertEqual(stale['opening']['status'],'difficulty_already_changed')
+
+    def test_opening_evaluator_cannot_silently_ignore_the_prefix(self):
+        settings=dict(opening_adaptive=True,opening_share=.1,opening_moves=5,foundation={'id':'r1'})
+        with patch.object(curriculum,'evaluate',return_value=report(128,128)):
+            self.assertEqual(curriculum.qualify_opening(settings,{},Path('/weights.bin'),73)['status'],'evaluation_failed')
+
     def fixture(self,folder):
         settings=dict(adaptive=True,level=0,move_probability=.1,share=.1,increment=.1,
             threshold=.9,probe_games=128,confirmation_games=512,history=[],
@@ -126,6 +169,7 @@ class EngineCurriculumTests(unittest.TestCase):
             environment=run.call_args.kwargs['env']
             self.assertNotIn('DARKCHESS_ENGINE_CURRICULUM_FILE',environment)
             self.assertEqual(environment['DARKCHESS_ENGINE_MOVE_PROBABILITY'],'0.1')
+            self.assertEqual(environment['DARKCHESS_ENGINE_OPENING_MOVES'],'0')
 
 
 if __name__=='__main__':unittest.main()

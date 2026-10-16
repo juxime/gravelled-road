@@ -16,6 +16,8 @@ def publish_parameters(settings):
     row=f"{settings['level']} {settings['share']:.8f} {settings['move_probability']:.8f}"
     if settings.get('cycle_enabled'):
         row+=f" {settings['skill']} {int(bool(settings.get('foundation')))}"
+        if settings.get('opening_moves'):
+            row+=f" {settings['opening_moves']}"
     temporary.write_text(row+'\n')
     os.replace(temporary,path)
 
@@ -43,6 +45,7 @@ def evaluate(settings,weights,games,seed):
         DARKCHESS_ENGINE_NODES=str(settings['nodes']),DARKCHESS_ENGINE_DEPTH=str(settings['depth']),
         DARKCHESS_ENGINE_SKILL=str(settings['skill']),
         DARKCHESS_ENGINE_CACHE='0',
+        DARKCHESS_ENGINE_OPENING_MOVES=str(settings.get('evaluation_opening_moves',0)),
         DARKCHESS_ENGINE_MOVE_PROBABILITY=str(settings['move_probability']))
     # Evaluation fixes its opponent snapshot even if another learner advances it.
     environment.pop('DARKCHESS_ENGINE_CURRICULUM_FILE',None)
@@ -55,6 +58,63 @@ def evaluate(settings,weights,games,seed):
     result=subprocess.run(command,
         env=environment,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=60,check=True)
     return json.loads(result.stdout.splitlines()[-1])
+
+
+def qualify_opening(settings,worker,weights,seed):
+    """Qualify the opening variant independently of mixed advice or pool wins."""
+    if not settings.get('opening_adaptive') or not settings.get('opening_share'):return None
+    moves=settings.get('opening_moves',5)
+    result=dict(status='not_qualified',moves=moves,level=settings.get('opening_level',0),
+        foundation=settings.get('foundation'),threshold=settings.get('opening_threshold',.9))
+    if not settings.get('foundation'):
+        return {**result,'status':'missing_frozen_foundation'}
+    fixed={**settings,'move_probability':0,'evaluation_opening_moves':moves}
+    probe_games=settings.get('opening_probe_games',128)
+    confirmation_games=settings.get('opening_confirmation_games',512)
+    try:
+        result['probe']=evaluate(fixed,weights,probe_games,seed)
+        if result['probe'].get('opening_moves')!=moves:
+            raise ValueError('Evaluator did not apply the requested opening length')
+        if passes(result['probe'],probe_games,result['threshold']):
+            result['confirmation']=evaluate(fixed,weights,confirmation_games,(seed+1000003)%1999000000+1)
+            if result['confirmation'].get('opening_moves')!=moves:
+                raise ValueError('Confirmation did not apply the requested opening length')
+            if passes(result['confirmation'],confirmation_games,result['threshold']):
+                result['status']='qualified'
+    except (subprocess.SubprocessError,OSError,ValueError) as error:
+        result.update(status='evaluation_failed',error=type(error).__name__)
+    return result
+
+
+def advance_opening(current,settings,result,worker,report_path):
+    """A stale result cannot advance a different prefix or frozen opponent."""
+    opening=result.get('opening')
+    if not opening:return
+    active=current['engine_opponent']
+    identity=('opening_level','opening_moves','opening_threshold','opening_adaptive','foundation','skill','cycle',
+              'engine_sha256','evaluator_sha256','depth','nodes')
+    if opening['status']=='qualified':
+        if not all(active.get(k)==settings.get(k) for k in identity):
+            opening['status']='difficulty_already_changed'
+        else:
+            before=active.get('opening_moves',5)
+            after=min(10000,before+active.get('opening_increment',2))
+            if after==before:
+                opening['status']='maximum_opening_strength'
+            else:
+                if active.get('follow_frozen_method'):
+                    import darkchess_shared_league as shared
+                    shared.refresh_sparring_foundation(current)
+                active.setdefault('opening_history',[]).append(dict(at=league.now(),
+                    qualified_by=worker['method'],from_moves=before,to_moves=after,
+                    foundation=active['foundation'],sha256=result['sha256'],report=str(report_path)))
+                active['opening_moves']=after
+                active['opening_level']=active.get('opening_level',0)+1
+                opening.update(status='advanced',next_moves=after)
+                print(json.dumps(dict(event='opening_curriculum_advanced',method=worker['method'],
+                    from_moves=before,to_moves=after,foundation=active['foundation']['id'])),flush=True)
+    active.setdefault('opening_last_evaluations',{})[worker['method']]={**opening,
+        'at':result['at'],'steps':worker['total_steps'],'report':str(report_path)}
 
 
 def freeze_latest_baseline(folder,cycle):
@@ -117,7 +177,9 @@ def advance(folder,active,worker,settings,result,report_path):
 
 def check(folder,worker,state,weights):
     settings=copy.deepcopy(state.get('engine_opponent',{}))
-    if not settings.get('adaptive') or (settings['move_probability']>=1 and not settings.get('cycle_enabled')):
+    mixed_enabled=settings.get('adaptive') and (settings['move_probability']<1 or settings.get('cycle_enabled'))
+    opening_enabled=settings.get('opening_adaptive') and settings.get('opening_share',0)>0
+    if not mixed_enabled and not opening_enabled:
         return None
     level=settings['level'];threshold=settings.get('threshold',.9)
     seed=(state['seed']+worker['checks']*10007+level*1000003+worker['seed'])%1999000000+1
@@ -133,16 +195,19 @@ def check(folder,worker,state,weights):
         if cadence and (not previous or worker['checks']-previous.get('checks',0)>=cadence):
             pure={**settings,'move_probability':1,'foundation':None}
             result['pure_stockfish']=evaluate(pure,weights,settings.get('pure_probe_games',128),seed+2000003)
-        probe=evaluate(settings,weights,settings['probe_games'],seed)
-        result['probe']=probe
-        if passes(probe,settings['probe_games'],threshold):
-            confirmation=evaluate(settings,weights,settings['confirmation_games'],seed+1000003)
-            result['confirmation']=confirmation
-            if passes(confirmation,settings['confirmation_games'],threshold):
-                result['status']='qualified'
+        if mixed_enabled:
+            probe=evaluate(settings,weights,settings['probe_games'],seed)
+            result['probe']=probe
+            if passes(probe,settings['probe_games'],threshold):
+                confirmation=evaluate(settings,weights,settings['confirmation_games'],seed+1000003)
+                result['confirmation']=confirmation
+                if passes(confirmation,settings['confirmation_games'],threshold):
+                    result['status']='qualified'
     except (subprocess.SubprocessError,OSError,ValueError) as error:
         # Preserve PPO and its checkpoint if this optional sparring check fails.
         result.update(status='evaluation_failed',error=type(error).__name__)
+    opening=qualify_opening(settings,worker,weights,(seed+3000003)%1999000000+1)
+    if opening is not None:result['opening']=opening
     atomic_json(directory/'report.json',result)
     with league.locked(folder):
         current=json.loads((folder/'registry.json').read_text())
@@ -157,6 +222,7 @@ def check(folder,worker,state,weights):
                 result.update(status='transition_failed',error=type(error).__name__)
         elif result['status']=='qualified':
             result['status']='level_already_changed'
+        advance_opening(current,settings,result,worker,directory/'report.json')
         active.setdefault('last_evaluations',{})[worker['method']]={**result,'report':str(directory/'report.json')}
         if result.get('pure_stockfish'):
             active.setdefault('pure_evaluations',{})[worker['method']]={

@@ -65,6 +65,12 @@ class Collector:
             pure=state.get('engine_opponent',{}).get('pure_evaluations',{}).get(method)
             if pure:
                 worker['pureStockfish']={k:pure[k] for k in ('wins','games','at','depth','nodes','skill')}
+            opening=state.get('engine_opponent',{}).get('opening_last_evaluations',{}).get(method)
+            if opening:
+                worker['openingEvaluation']={k:opening[k] for k in ('at','moves','status')}
+                for phase in ('probe','confirmation'):
+                    row=opening.get(phase,{})
+                    worker['openingEvaluation'][phase+'WinRate']=row['wins']/row['games'] if row.get('games') else None
             engine_check=state.get('engine_opponent',{}).get('last_evaluations',{}).get(method)
             if engine_check:
                 worker['engineEvaluation']={k:engine_check[k] for k in ('at','level','move_probability','status')}
@@ -161,7 +167,7 @@ class Collector:
                                    "reconstructionLambda": state["reconstruction_lambda"],
                                    "checkpointEvery": state["checkpoint_interval"] * state["total_agents"] * 64,
                                    'ppoWorkers':state.get('ppo_enabled_workers',list(METHODS)),
-                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','opening_share','move_probability','depth','nodes','adaptive','level','threshold','increment','cycle_enabled','cycle','cycle_ceiling','skill','fallback','follow_frozen_method') if k in state['engine_opponent']} if state.get('engine_opponent') else None})
+                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','opening_share','opening_moves','opening_adaptive','opening_increment','opening_threshold','move_probability','depth','nodes','adaptive','level','threshold','increment','cycle_enabled','cycle','cycle_ceiling','skill','fallback','follow_frozen_method') if k in state['engine_opponent']} if state.get('engine_opponent') else None})
         return data
 
 
