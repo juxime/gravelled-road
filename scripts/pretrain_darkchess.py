@@ -217,17 +217,22 @@ class Student(nn.Module):
         # Signature deliberately accepts no board truth, teacher logits or FEN.
         if state is None:
             state = observations.new_zeros(self.layers, observations.shape[1], self.hidden)
-        states = list(state.unbind(0))
-        features = []
-        for obs in observations.unbind(0):
-            x = self.encoder(obs)
-            for layer, projection in enumerate(self.projections):
-                z, gate, highway = projection(x).chunk(3, -1)
-                candidate = torch.where(z >= 0, z+.5, z.sigmoid())
-                states[layer] = states[layer]+gate.sigmoid()*(candidate-states[layer])
-                x = highway.sigmoid()*states[layer]+(1-highway.sigmoid())*x
-            features.append(x)
-        features = torch.stack(features)
+        # A layer's inputs are independent of its own recurrent state. Project
+        # the whole sequence together, then carry that state in temporal order.
+        # This preserves the native recurrence and BPTT while avoiding a tiny
+        # encoder/projection matrix multiplication for every individual frame.
+        features = self.encoder(observations)
+        states = []
+        for projection, hidden in zip(self.projections, state.unbind(0)):
+            z, gate, highway = projection(features).chunk(3, -1)
+            candidate = torch.where(z >= 0, z+.5, z.sigmoid())
+            gate, highway = gate.sigmoid(), highway.sigmoid()
+            history = []
+            for g, value in zip(gate.unbind(0), candidate.unbind(0)):
+                hidden = hidden+g*(value-hidden)
+                history.append(hidden)
+            features = highway*torch.stack(history)+(1-highway)*features
+            states.append(hidden)
         logits = self.decoder(features)[..., :ACTIONS]
         reconstruction = None if self.reconstruction is None else self.reconstruction(features).reshape(*features.shape[:2], 64, 7)
         return logits, torch.stack(states), reconstruction

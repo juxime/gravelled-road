@@ -135,3 +135,39 @@ PPO; the other learners continue. The expert dataset remains evaluation-only,
 with the same check frequency, reference and two-warning stopping thresholds.
 The 60% goal is a required handoff condition, not a guarantee that a fogged
 student can match a full-information teacher that accurately.
+
+## Recurrent execution acceleration (October 16)
+
+The student now projects all timesteps together within each recurrent layer.
+The hidden-state update still runs in temporal order, with the same MinGRU
+equations, highway connection, carried states and 32-frame truncated BPTT.
+Inputs, targets, loss weights, batch composition and optimizer steps are
+unchanged. An independent stepwise reference checks outputs, incoming-state
+gradients, observation gradients and every parameter gradient. Native-network
+equivalence and chunked-state tests also pass. Execution remains IEEE float32;
+the tested TF32 mode did not improve this workload and was not enabled.
+
+Evaluation accumulates losses and counts on the GPU and transfers final totals
+together, avoiding repeated synchronization and duplicate loss computation.
+All 20,956 held-out expert labels and both generated validation sets still run
+at the original cadence, against the original expert reference and thresholds.
+Padding and ignored labels contribute no loss or metric count; invalid targets
+still fail validation. Checkpoints now save at every validation check and on
+exit, rather than additionally writing the 72 MB model/Adam state after every
+eight-game batch. A preemption can discard work since the last check; reserved
+contexts remain excluded from later optimization.
+
+On the shared L40S, the first controlled optimization benchmark measured
+54–57 ms per 32-frame chunk for the stepwise implementation, versus 15–19 ms
+for batched projections. Expert top-1 accuracy was identical and expert CE
+differed by less than 3e-8. A subsequent full-fold evaluation benchmark with
+device-side metric accumulation measured about 0.29 seconds. Component timings
+vary with concurrent PPO; the execution-upgrade artifacts retain the complete
+before/after live throughput windows separately from these timings.
+
+The deployed upgrade resumes the same model, Adam state, elapsed schedule,
+novelty ledger, validation sets, expert baseline and guard counter. The prior
+resume file and benchmark results are kept under
+`pretraining-stockfish/execution-upgrades/batched-fp32-20261016T144145Z`.
+Execution metadata and pinned source hashes record the change; the semantic
+protocol and the separate live PPO learner are unaffected by this optimization.

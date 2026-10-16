@@ -218,6 +218,8 @@ def train(args):
     execution=dict(at=time.time(),engine=command[0],engine_sha256=digest(Path(command[0])),
         teacher_backend='stockfish-cpu' if teacher=='stockfish' else getattr(args,'teacher_backend','eigen'),
         matmul_precision=getattr(args,'matmul_precision','highest'),
+        recurrent_execution='batched_projections_sequential_state_fp32',
+        checkpoint_cadence='every_validation_check_and_exit',
         evaluation_batch_size=getattr(args,'evaluation_batch_size',None) or args.batch_games*2)
     with (folder/'execution.jsonl').open('a') as stream:stream.write(json.dumps(execution)+'\n')
     manifest=json.loads((args.experts/'manifest.json').read_text())
@@ -356,12 +358,17 @@ def train(args):
             state['phase_seconds']['training']+=time.monotonic()-training_began
             # No replay buffer or epochs: discard this batch after its single pass.
             del data,sequences
-            save();progress()
+            # Validation checkpoints are already frequent (about every 2,048
+            # fresh labels). Writing the full model + Adam after each eight-game
+            # batch needlessly stalls GPU work on shared storage. The durable
+            # context ledger still excludes every generated game on a restart.
+            progress()
             if state['fresh_labels']-state['last_check_labels']>=args.validate_labels:
                 reason=check()
         if reason is None:reason=check() or 'time_limit'
         if not torch.equal(original_value,model.decoder.weight[-1]):
             raise ValueError('Value head changed during imitation')
+        save()
         model.save_native(folder/'final.bin')
         qualified=reason=='target_accuracy'
         selected=folder/('qualified.bin' if qualified else 'best.bin')

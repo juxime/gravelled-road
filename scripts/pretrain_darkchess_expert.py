@@ -211,26 +211,37 @@ def padded_batch(sequences,device):
 
 @torch.no_grad()
 def evaluate(model,sequences,batch_size,device):
-    sums=dict(human_ce=0.,teacher_ce=0.,human_correct=0,teacher_correct=0,human_n=0,teacher_n=0,
-              reconstruction_ce=0.,hidden_n=0,pieces=0,piece_correct=0,occupancy_correct=0)
+    # Accumulate on-device; converting every count/loss to a Python number
+    # would synchronize the GPU dozens of times per recurrent chunk.
+    names=('human_ce','teacher_ce','human_correct','teacher_correct','human_n','teacher_n',
+           'reconstruction_ce','hidden_n','pieces','piece_correct','occupancy_correct','invalid')
+    totals=torch.zeros(len(names),dtype=torch.float64,device=device)
+    sums=dict(zip(names,totals.unbind()))
     for index in range(0,len(sequences),batch_size):
         data=padded_batch(sequences[index:index+batch_size],device);state=None
         for start in range(0,len(data['observations']),32):
             batch={k:v[start:start+32] for k,v in data.items()}
             logits,state,head=model(batch['observations'],state)
-            _,aux,_,masked=losses(logits,head,batch,'mixed')
+            masked=logits.masked_fill(~batch['legal'],-1e9)
+            predicted_action=masked.argmax(-1)
             for key in ('human','teacher'):
-                valid=batch[key]!=IGNORE;n=int(valid.sum())
-                if n:
-                    sums[key+'_ce']+=float(F.cross_entropy(masked[valid],batch[key][valid]))*n
-                    sums[key+'_correct']+=int((masked.argmax(-1)[valid]==batch[key][valid]).sum())
-                    sums[key+'_n']+=n
+                target=batch[key];valid=target!=IGNORE
+                legal=batch['legal'].gather(-1,target.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+                sums['invalid'].add_((valid&~legal).sum())
+                sums[key+'_ce'].add_(F.cross_entropy(masked.flatten(0,1),target.flatten(),
+                                                   ignore_index=IGNORE,reduction='sum'))
+                sums[key+'_correct'].add_(((predicted_action==target)&valid).sum())
+                sums[key+'_n'].add_(valid.sum())
             hidden=batch['board_targets']!=IGNORE;truth=batch['board_targets'][hidden]
-            predicted=head.argmax(-1)[hidden];n=int(hidden.sum())
-            sums['reconstruction_ce']+=float(aux)*n;sums['hidden_n']+=n
-            sums['pieces']+=int((truth>0).sum());sums['piece_correct']+=int(((truth>0)&(predicted==truth)).sum())
+            predicted=head.argmax(-1)[hidden]
+            sums['reconstruction_ce'].add_(F.cross_entropy(head.reshape(-1,7),batch['board_targets'].reshape(-1),
+                                                          ignore_index=IGNORE,reduction='sum'))
+            sums['hidden_n'].add_(hidden.sum())
+            sums['pieces'].add_((truth>0).sum());sums['piece_correct'].add_(((truth>0)&(predicted==truth)).sum())
             occupied=(1-head.softmax(-1)[...,0])[hidden]>=.5
-            sums['occupancy_correct']+=int((occupied==(truth>0)).sum())
+            sums['occupancy_correct'].add_((occupied==(truth>0)).sum())
+    sums=dict(zip(names,totals.cpu().tolist()))
+    if sums['invalid']:raise ValueError('Teacher target is outside the native legal-action mask')
     result={key+'_ce':sums[key+'_ce']/max(sums[key+'_n'],1) for key in ('human','teacher')}
     result.update({key+'_accuracy':sums[key+'_correct']/max(sums[key+'_n'],1) for key in ('human','teacher')})
     result.update(policy_ce=.5*(result['human_ce']+result['teacher_ce']),

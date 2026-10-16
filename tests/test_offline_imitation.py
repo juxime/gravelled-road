@@ -1,4 +1,5 @@
 import json
+import copy
 from pathlib import Path
 import subprocess
 import sys
@@ -36,6 +37,36 @@ class OfflineImitationTests(unittest.TestCase):
             torch.testing.assert_close(torch.cat([first, last]), all_logits)
             torch.testing.assert_close(torch.cat([first_head, last_head]), all_head)
             torch.testing.assert_close(state, all_state)
+
+    def test_batched_projections_match_stepwise_outputs_states_and_gradients(self):
+        torch.manual_seed(31)
+        model = Student(hidden=8, layers=2, reconstruction=True)
+        reference = copy.deepcopy(model)
+        observations = torch.randn(7, 3, OBS, requires_grad=True)
+        other_observations = observations.detach().clone().requires_grad_()
+        initial = torch.randn(2, 3, 8, requires_grad=True)
+        other_initial = initial.detach().clone().requires_grad_()
+        actual = model(observations, initial)
+        # Independent implementation of the original per-timestep recurrence.
+        states = list(other_initial.unbind(0));features = []
+        for obs in other_observations.unbind(0):
+            x = reference.encoder(obs)
+            for layer, projection in enumerate(reference.projections):
+                z, gate, highway = projection(x).chunk(3, -1)
+                candidate = torch.where(z >= 0, z+.5, z.sigmoid())
+                states[layer] = states[layer]+gate.sigmoid()*(candidate-states[layer])
+                x = highway.sigmoid()*states[layer]+(1-highway.sigmoid())*x
+            features.append(x)
+        features = torch.stack(features)
+        expected = (reference.decoder(features)[..., :ACTIONS], torch.stack(states),
+                    reference.reconstruction(features).reshape(7, 3, 64, 7))
+        for a, b in zip(actual, expected):torch.testing.assert_close(a, b)
+        sum(v.square().mean() for v in actual).backward()
+        sum(v.square().mean() for v in expected).backward()
+        torch.testing.assert_close(observations.grad, other_observations.grad)
+        torch.testing.assert_close(initial.grad, other_initial.grad)
+        for a, b in zip(model.parameters(), reference.parameters()):
+            torch.testing.assert_close(a.grad, b.grad)
 
     def test_auxiliary_targets_are_not_inputs_but_train_shared_recurrence(self):
         model = Student(hidden=8, layers=2, reconstruction=True)
