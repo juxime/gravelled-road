@@ -76,6 +76,17 @@ def load(folder):
     return state
 
 
+def refresh_sparring_foundation(state):
+    """Both engine variants follow the newest immutable reconstruction bot."""
+    engine=state.get('engine_opponent',{})
+    method=engine.get('follow_frozen_method')
+    if not method:return
+    bot=next(b for b in reversed(state['archive']) if b.get('slot',b.get('method'))==method)
+    engine['foundation']={k:bot[k] for k in ('id','weights','sha256')}
+    engine['foundation']['method']=bot.get('method',method)
+    engine['fallback']='latest frozen fog-of-war reconstruction '+bot['id']
+
+
 def publish(folder, state):
     by_id = {b['id']: b for b in state['archive']}
     config = configparser.ConfigParser(interpolation=None)
@@ -90,7 +101,7 @@ def publish(folder, state):
             bot=dict(weights=foundation['weights'],id=foundation['id'])
         else:
             bot=next(b for b in reversed(state['archive']) if b.get('slot',b.get('method'))=='baseline')
-        config['opponent.slot8']={'weights':bot['weights'],'bot_id':bot['id'],'method':'sparring_baseline'}
+        config['opponent.slot8']={'weights':bot['weights'],'bot_id':bot['id'],'method':'sparring_frozen'}
     path = folder / 'training_pool.ini'
     temporary = path.with_suffix('.tmp')
     with temporary.open('w') as stream:
@@ -262,6 +273,7 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
         current['pool'] = [b['id'] for b in select_pool(current['archive'], current['pool_seed'])]
         current['version'] += 1
         current['updated_at'] = league.now()
+        refresh_sparring_foundation(current)
         atomic_json(folder/'registry.json', current)
         publish(folder, current)
         print(json.dumps({'event': 'shared_promoted', 'method': worker['method'],
@@ -381,6 +393,10 @@ def run(args):
         elif pending and (worker_folder/'STOP').exists():
             if (worker_folder/'STOP').read_text().strip()=='pretraining:'+pending['id']:
                 (worker_folder/'STOP').unlink()
+        state=load(folder)
+        if 'ppo_enabled_workers' in state and args.worker not in state['ppo_enabled_workers']:
+            (worker_folder/'STOP').write_text('PPO paused by user; offline pretraining remains separate.\n')
+            return 0
         while not (folder/'STOP').exists() and not (worker_folder/'STOP').exists():
             with league.locked(folder):
                 state = load(folder);verify(state);publish(folder, state)
@@ -524,9 +540,12 @@ def complete_pretraining(folder, slot, plan):
             atomic_json(directory/'worker.json',replacement)
             atomic_json(folder/'registry.json',state)
         pause=directory/'STOP'
-        if pause.exists() and pause.read_text().strip()=='pretraining:'+plan['id']:
+        enabled=state.get('ppo_enabled_workers',METHODS)
+        if slot not in enabled:
+            pause.write_text('Completed pretraining held separately: reconstruction-only PPO.\n')
+        elif pause.exists() and pause.read_text().strip()=='pretraining:'+plan['id']:
             pause.unlink()
-        print(json.dumps(dict(event='pretraining_joined_league',slot=slot,variant=replacement['variant'],
+        print(json.dumps(dict(event='pretraining_joined_league' if slot in enabled else 'pretraining_completed_held',slot=slot,variant=replacement['variant'],
                               pretraining_updates=result['updates'],reconstruction_lambda=.1)),flush=True)
 
 

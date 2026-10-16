@@ -62,6 +62,9 @@ class Collector:
             directory = self.folder / "workers" / method
             worker = data["workers"][method]
             raw=json.loads((directory/'worker.json').read_text())
+            pure=state.get('engine_opponent',{}).get('pure_evaluations',{}).get(method)
+            if pure:
+                worker['pureStockfish']={k:pure[k] for k in ('wins','games','at','depth','nodes','skill')}
             engine_check=state.get('engine_opponent',{}).get('last_evaluations',{}).get(method)
             if engine_check:
                 worker['engineEvaluation']={k:engine_check[k] for k in ('at','level','move_probability','status')}
@@ -116,6 +119,10 @@ class Collector:
             worker["metricsUpdatedAt"] = timestamp(modified) if modified is not None else None
             worker["metricsAgeSeconds"] = max(0, now - modified) if modified is not None else None
             worker["stale"] = modified is None or now - modified > 180
+            worker['pausedByUser']=method not in state.get('ppo_enabled_workers',METHODS) and not worker.get('pretraining')
+            if worker['pausedByUser']:
+                worker['status']='paused';worker['stale']=False
+                worker['metrics']['SPS']=0
             if worker.get('pretraining'):
                 phase_path=Path(plan['dataset_manifest']).parent/'progress.json' if preparing else Path(plan['progress'])
                 phase_modified=phase_path.stat().st_mtime if phase_path.is_file() else None
@@ -153,7 +160,8 @@ class Collector:
                                    "confirmationGames": state["confirmation_games"],
                                    "reconstructionLambda": state["reconstruction_lambda"],
                                    "checkpointEvery": state["checkpoint_interval"] * state["total_agents"] * 64,
-                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','move_probability','depth','nodes','adaptive','level','threshold','increment','cycle_enabled','cycle','cycle_ceiling','skill','fallback') if k in state['engine_opponent']} if state.get('engine_opponent') else None})
+                                   'ppoWorkers':state.get('ppo_enabled_workers',list(METHODS)),
+                                   'engineOpponent':{k:state['engine_opponent'][k] for k in ('id','share','opening_share','move_probability','depth','nodes','adaptive','level','threshold','increment','cycle_enabled','cycle','cycle_ceiling','skill','fallback','follow_frozen_method') if k in state['engine_opponent']} if state.get('engine_opponent') else None})
         return data
 
 

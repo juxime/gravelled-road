@@ -42,6 +42,7 @@ def evaluate(settings,weights,games,seed):
     environment=dict(os.environ,DARKCHESS_ENGINE=settings['engine'],
         DARKCHESS_ENGINE_NODES=str(settings['nodes']),DARKCHESS_ENGINE_DEPTH=str(settings['depth']),
         DARKCHESS_ENGINE_SKILL=str(settings['skill']),
+        DARKCHESS_ENGINE_CACHE='0',
         DARKCHESS_ENGINE_MOVE_PROBABILITY=str(settings['move_probability']))
     # Evaluation fixes its opponent snapshot even if another learner advances it.
     environment.pop('DARKCHESS_ENGINE_CURRICULUM_FILE',None)
@@ -90,9 +91,15 @@ def advance(folder,active,worker,settings,result,report_path):
             result['status']='maximum_engine_strength'
             return
         cycle=active.get('cycle',0)+1
-        foundation=freeze_latest_baseline(folder,cycle)
+        if active.get('follow_frozen_method'):
+            import darkchess_shared_league as shared
+            current=json.loads((folder/'registry.json').read_text())
+            shared.refresh_sparring_foundation(current)
+            foundation=current['engine_opponent']['foundation']
+        else:
+            foundation=freeze_latest_baseline(folder,cycle)
         extra=dict(cycle=cycle,skill=next_skill,foundation=foundation,
-            fallback='frozen fog-of-war baseline '+foundation['id'])
+            fallback='frozen fog-of-war bot '+foundation['id'])
         probability=active.get('cycle_restart_probability',.1)
     else:
         probability=round(min(ceiling,active['move_probability']+active.get('increment',.1)),8)
@@ -121,6 +128,10 @@ def check(folder,worker,state,weights):
         foundation=settings.get('foundation'),weights=str(weights),sha256=digest(weights),
         seed=seed,status='not_qualified')
     try:
+        cadence=settings.get('pure_probe_every_checks',0)
+        if cadence and worker['checks']%cadence==0:
+            pure={**settings,'move_probability':1,'foundation':None}
+            result['pure_stockfish']=evaluate(pure,weights,settings.get('pure_probe_games',128),seed+2000003)
         probe=evaluate(settings,weights,settings['probe_games'],seed)
         result['probe']=probe
         if passes(probe,settings['probe_games'],threshold):
@@ -146,6 +157,10 @@ def check(folder,worker,state,weights):
         elif result['status']=='qualified':
             result['status']='level_already_changed'
         active.setdefault('last_evaluations',{})[worker['method']]={**result,'report':str(directory/'report.json')}
+        if result.get('pure_stockfish'):
+            active.setdefault('pure_evaluations',{})[worker['method']]={
+                **result['pure_stockfish'],'at':result['at'],'steps':worker['total_steps'],
+                'depth':settings['depth'],'nodes':settings['nodes'],'skill':settings['skill']}
         current['updated_at']=league.now()
         atomic_json(folder/'registry.json',current)
         if active.get('cycle_enabled'):
@@ -155,6 +170,7 @@ def check(folder,worker,state,weights):
                 # The first neural fallback needs the new fixed inference layout.
                 # Files avoid taking worker locks while holding the registry lock.
                 for method in shared.METHODS:
+                    if method not in current.get('ppo_enabled_workers',shared.METHODS):continue
                     worker_folder=folder/'workers'/method
                     if worker_folder.is_dir():
                         learner=json.loads((worker_folder/'worker.json').read_text())

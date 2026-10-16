@@ -18,6 +18,36 @@ from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_completed_offline_phase_stays_held_when_ppo_slot_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            state['ppo_enabled_workers']=['reconstruction'];atomic_json(folder/'registry.json',state)
+            directory=folder/'workers/branching';directory.mkdir(parents=True)
+            old=folder/'old.bin';old.write_bytes(b'old checkpoint')
+            source=folder/'pretrained.bin';source.write_bytes(b'pretrained weights')
+            Path(str(source)+'.recon').write_bytes(b'head')
+            result=folder/'result.json'
+            atomic_json(result,dict(status='complete',weights=str(source),sha256=digest(source),updates=2))
+            plan=dict(id='held',result=str(result),entropy_epoch=2)
+            worker=self.worker('branching');worker.update(latest_weights=str(old),pretraining=plan,pool_version=0,trainer='native')
+            atomic_json(directory/'worker.json',worker);(directory/'STOP').write_text('pretraining:held\n')
+            shared.complete_pretraining(folder,'branching',plan)
+            self.assertTrue((directory/'STOP').exists())
+            saved=json.loads((directory/'worker.json').read_text())
+            self.assertEqual(saved['pretraining']['status'],'complete')
+            self.assertEqual(Path(saved['latest_weights']).read_bytes(),source.read_bytes())
+
+    def test_engine_foundation_follows_latest_frozen_reconstruction_only(self):
+        state=dict(engine_opponent=dict(follow_frozen_method='reconstruction'),archive=[
+            dict(id='r1',method='reconstruction',weights='r1.bin',sha256='r1'),
+            dict(id='r2',method='reconstruction',weights='r2.bin',sha256='r2'),
+            dict(id='b3',method='baseline',weights='b3.bin',sha256='b3')])
+        shared.refresh_sparring_foundation(state)
+        self.assertEqual(state['engine_opponent']['foundation']['id'],'r2')
+        state['archive'].append(dict(id='r4',method='reconstruction',weights='r4.bin',sha256='r4'))
+        shared.refresh_sparring_foundation(state)
+        self.assertEqual(state['engine_opponent']['foundation']['id'],'r4')
+
     def test_pretraining_failure_records_actual_pid_and_exit_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);self.fixture(folder);directory=folder/'workers/branching';directory.mkdir(parents=True)
@@ -397,11 +427,16 @@ class SharedLeagueTests(unittest.TestCase):
     def test_promotion_preserves_head_tags_and_updates_shared_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);state=self.fixture(folder)
+            state['engine_opponent']=dict(cycle_enabled=True,follow_frozen_method='reconstruction')
+            atomic_json(folder/'registry.json',state)
             weights=folder/'aux.bin';weights.write_bytes(b'aux policy')
             Path(str(weights)+'.recon').write_bytes(b'aux head')
             report,confirmation=self.reports(weights,state)
             result=shared.commit_promotion(folder,state,self.worker('reconstruction'),weights,report,confirmation)
             latest=shared.load(folder)
+            self.assertEqual(latest['engine_opponent']['foundation']['id'],result)
+            ini=configparser.ConfigParser();ini.read(folder/'training_pool.ini')
+            self.assertEqual(ini['opponent.slot8']['bot_id'],result)
             self.assertEqual(result,'b0012');self.assertEqual(latest['version'],1)
             bot=latest['archive'][-1]
             self.assertEqual(bot['method'],'reconstruction')
