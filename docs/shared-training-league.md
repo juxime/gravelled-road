@@ -4,6 +4,14 @@ Branch: `codex/shared-training-league`. State lives in
 `logs/shared_league` in this worktree. The previous single-learner job stopped
 cleanly at checkpoint `0000002478833664.bin`; its original archive is preserved.
 
+The final paused baseline at 5,599,395,840 worker steps is a mandatory opponent
+within the eight-member pool. Its immutable copy matches the final-baseline
+opponent in the 2026-10-16 head-to-head trial. The archive entry uses
+`mandatory_pool_member=true` and `exclude_from_recent=true`: four recent bots
+remain intact, while this baseline occupies one of the four older slots.
+Every future pool resample retains it, including promotion qualification.
+The existing 80/10/10 training split and frozen-opponent sampling weights apply.
+
 The workers train separate networks:
 
 | Worker | Auxiliary reconstruction | Live branching |

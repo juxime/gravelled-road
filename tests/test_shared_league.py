@@ -18,6 +18,47 @@ from evaluate_darkchess_paragons import atomic_json,digest
 
 
 class SharedLeagueTests(unittest.TestCase):
+    def test_mandatory_baseline_uses_one_older_slot_across_seeds_and_promotions(self):
+        archive=[dict(id=f'b{i}',method='branching' if i==0 else 'reconstruction') for i in range(20)]
+        anchor=dict(id='baseline_final',method='baseline',mandatory_pool_member=True,exclude_from_recent=True)
+        archive.append(anchor)
+        for generation in range(5):
+            for seed in range(12):
+                pool=shared.select_pool(archive,seed)
+                recent=list(reversed([b for b in archive if not b.get('exclude_from_recent')][-4:]))
+                self.assertEqual(pool[:4],recent)
+                self.assertEqual(len({b['id'] for b in pool}),8)
+                self.assertIn(anchor,pool[4:])
+                self.assertEqual({b['method'] for b in pool},set(shared.METHODS))
+            archive.append(dict(id=f'new{generation}',method='reconstruction'))
+
+    def test_promotion_keeps_mandatory_baseline_and_publishes_exactly_eight_slots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);state=self.fixture(folder)
+            anchor=dict(id='baseline_final',method='baseline',weights=str(folder/'anchor.bin'),
+                sha256='anchor',mandatory_pool_member=True,exclude_from_recent=True)
+            state['archive'].append(anchor)
+            state['pool']=[b['id'] for b in shared.select_pool(state['archive'],state['pool_seed'])]
+            atomic_json(folder/'registry.json',state)
+            weights=folder/'new.bin';weights.write_bytes(b'new reconstruction')
+            probe,confirmation=self.reports(weights,state)
+            shared.commit_promotion(folder,state,self.worker('reconstruction'),weights,probe,confirmation)
+            current=shared.load(folder);self.assertIn(anchor['id'],current['pool'])
+            self.assertEqual(len(current['pool']),8)
+            ini=configparser.ConfigParser();ini.read(folder/'training_pool.ini')
+            slots=[s for s in ini.sections() if s.startswith('opponent.')]
+            self.assertEqual(len(slots),8)
+            self.assertEqual({ini[s]['bot_id'] for s in slots},set(current['pool']))
+
+    def test_immutable_transition_copy_can_be_retried_after_interrupted_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);source=folder/'source.bin';target=folder/'saved.bin'
+            source.write_bytes(b'weights');Path(str(source)+'.recon').write_bytes(b'head')
+            expected=shared.snapshot_file(source,target)
+            self.assertEqual(shared.snapshot_file(source,target),expected)
+            source.write_bytes(b'different')
+            with self.assertRaisesRegex(ValueError,'different weights'):shared.snapshot_file(source,target)
+
     def test_completed_offline_phase_stays_held_when_ppo_slot_disabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);state=self.fixture(folder)

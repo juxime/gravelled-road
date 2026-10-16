@@ -53,15 +53,17 @@ def bind_worker_cpu(state, method):
 
 
 def select_pool(archive, seed):
-    """Four newest; four random older, covering missing methods when possible."""
-    recent = list(reversed(archive[-4:]))
-    older = archive[:-4]
+    """Four recent; four older including mandatory bots and method coverage."""
+    eligible=[b for b in archive if not b.get('exclude_from_recent',False)]
+    recent = list(reversed(eligible[-4:]))
+    older = [b for b in archive if b not in recent]
     rng = random.Random(seed)
-    chosen = []
-    represented = {b.get('slot', b.get('method', 'baseline')) for b in recent}
+    chosen = [b for b in older if b.get('mandatory_pool_member',False)]
+    if len(chosen)>4:raise ValueError('Mandatory older opponents exceed the four older pool slots')
+    represented = {b.get('slot', b.get('method', 'baseline')) for b in recent+chosen}
     for method in METHODS:
-        candidates = [b for b in older if b.get('slot', b.get('method', 'baseline')) == method]
-        if method not in represented and candidates:
+        candidates = [b for b in older if b not in chosen and b.get('slot', b.get('method', 'baseline')) == method]
+        if method not in represented and candidates and len(chosen)<4:
             chosen.append(rng.choice(candidates))
     rest = [b for b in older if b not in chosen]
     chosen += rng.sample(rest, min(4-len(chosen), len(rest)))
@@ -113,12 +115,21 @@ def publish(folder, state):
 
 def snapshot_file(source, target):
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
-    target.chmod(0o444)
+    # A preemption or an old manager handing off to newer pool-selection code
+    # can retry after immutable copies were written but before the state commit.
+    if target.exists():
+        if digest(source)!=digest(target):raise ValueError('Immutable snapshot already contains different weights')
+    else:
+        shutil.copyfile(source, target)
+        target.chmod(0o444)
     head = Path(str(source)+'.recon')
     if head.exists():
-        shutil.copyfile(head, Path(str(target)+'.recon'))
-        Path(str(target)+'.recon').chmod(0o444)
+        saved_head=Path(str(target)+'.recon')
+        if saved_head.exists():
+            if digest(head)!=digest(saved_head):raise ValueError('Immutable snapshot already contains a different reconstruction head')
+        else:
+            shutil.copyfile(head, saved_head)
+            saved_head.chmod(0o444)
     return digest(target)
 
 
