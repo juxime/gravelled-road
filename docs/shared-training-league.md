@@ -10,7 +10,12 @@ opponent in the 2026-10-16 head-to-head trial. The archive entry uses
 `mandatory_pool_member=true` and `exclude_from_recent=true`: four recent bots
 remain intact, while this baseline occupies one of the four older slots.
 Every future pool resample retains it, including promotion qualification.
-The existing 80/10/10 training split and frozen-opponent sampling weights apply.
+The current 60/30/10 frozen/mixed/opening training split and frozen-opponent
+sampling weights apply. The reconstruction learner holds its exploration
+coefficient at 0.001 rather than decaying it further. This per-worker
+`entropy_coefficient` setting survives restarts; older workers without the field
+retain their power-law schedule. LR remains 0.0009 and reconstruction lambda 0.1.
+The native launcher also honors this saved setting for already-running managers.
 
 The workers train separate networks:
 

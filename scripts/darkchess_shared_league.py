@@ -4,6 +4,7 @@ import argparse
 import configparser
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -241,6 +242,12 @@ def training_options(folder, worker, state, steps):
         'selfplay.checkpoint_callback': Path(__file__).resolve(),
         'selfplay.checkpoint_callback_state': worker_folder, 'teacher.enabled': 0,
     }
+    if worker.get('entropy_coefficient') is not None:
+        coefficient=worker['entropy_coefficient']
+        if isinstance(coefficient,bool) or not isinstance(coefficient,(int,float)) or not math.isfinite(coefficient) or coefficient<0:
+            raise ValueError('entropy_coefficient must be finite and nonnegative')
+        options.update({'train.entropy_schedule':'constant','train.ent_coef':coefficient,
+                        'train.anneal_ent_coef':0})
     if algorithm == 'branching' and worker.get('distinct_first_moves', False):
         options['branching.distinct_first_moves'] = 1
     if algorithm == 'branching':
@@ -281,6 +288,8 @@ def commit_promotion(folder, snapshot, worker, weights, probe, confirmation):
                    distinct_first_moves=worker.get('distinct_first_moves', False),
                    branching_options=copy.deepcopy(worker.get('branching_options',{})),
                    qualified_pool_version=snapshot['version'])
+        if worker.get('entropy_coefficient') is not None:
+            bot.update(entropy_schedule='constant',entropy_coefficient=worker['entropy_coefficient'])
         current['pool'] = [b['id'] for b in select_pool(current['archive'], current['pool_seed'])]
         current['version'] += 1
         current['updated_at'] = league.now()

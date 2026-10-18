@@ -211,6 +211,19 @@ class SharedLeagueTests(unittest.TestCase):
         self.assertEqual(options['train.beta_alpha'],.5)
         self.assertEqual(options['base.reset_every_horizon'],0)
 
+    def test_explicit_entropy_coefficient_survives_resume_and_rejects_invalid_values(self):
+        worker=self.worker('reconstruction');worker.update(entropy_coefficient=.001,entropy_schedule_epoch=115152)
+        options=shared.training_options(Path('/tmp/tuning'),worker,dict(hidden=512,layers=4),131072)
+        self.assertEqual(options['train.entropy_schedule'],'constant')
+        self.assertEqual(options['train.ent_coef'],.001)
+        self.assertEqual(options['train.anneal_ent_coef'],0)
+        self.assertEqual(options['train.beta_epoch_offset'],115152)
+        self.assertEqual(options['base.reset_every_horizon'],0)
+        for invalid in (-.001,float('nan'),float('inf'),True,'0.001'):
+            worker['entropy_coefficient']=invalid
+            with self.assertRaisesRegex(ValueError,'finite and nonnegative'):
+                shared.training_options(Path('/tmp/tuning'),worker,dict(hidden=512,layers=4),131072)
+
     def test_requested_restart_saves_weights_and_entropy_phase_without_evaluation(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp);state,directory=self.checkpoint_fixture(folder)
