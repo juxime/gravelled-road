@@ -42,9 +42,9 @@ int main(void) {
     file=fopen(settings,"w");fputs("2 0.15 0.1 2 1\n",file);fclose(file);
     nanosleep(&delay,NULL);
     assert(dc_engine_curriculum(&share,&advice,&skill,&neural,&opening)&&skill==2&&neural==1);
-    file=fopen(settings,"w");fputs("3 0.25 0.4 2 1 7\n",file);fclose(file);
+    file=fopen(settings,"w");fputs("3 0.4 0.4 2 1 7\n",file);fclose(file);
     nanosleep(&delay,NULL);
-    assert(dc_engine_curriculum(&share,&advice,&skill,&neural,&opening)&&opening==7&&fabsf(share-.25f)<1e-6f);
+    assert(dc_engine_curriculum(&share,&advice,&skill,&neural,&opening)&&opening==7&&fabsf(share-.4f)<1e-6f);
     int mixed_opening=0;
     assert(dc_engine_curriculum(&share,&advice,&skill,&neural,&mixed_opening)&&mixed_opening==0);
     Env env={0};env.bot_policy=3;env.engine_move_probability=0;env.engine_neural_fallback=1;

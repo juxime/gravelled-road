@@ -7,6 +7,7 @@ through unchanged. The eight neural promotion opponents remain unchanged.
 """
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -17,7 +18,7 @@ def configuration(arguments):
     if callback is None:raise ValueError('Engine curriculum requires a shared worker checkpoint state')
     state=Path(callback).resolve().parents[1]
     settings=json.loads((state/'registry.json').read_text())['engine_opponent']
-    if not 0<=settings['share']<=.25:raise ValueError('Engine share must be in [0, .25]')
+    if not 0<=settings['share']<=.4:raise ValueError('Engine share must be in [0, .4]')
     if not 0<=settings['move_probability']<=1:raise ValueError('Invalid engine move probability')
     for key in ('engine','trainer'):
         if hashlib.sha256(Path(settings[key]).read_bytes()).hexdigest()!=settings[key+'_sha256']:
@@ -37,6 +38,15 @@ def main():
         print(json.dumps(dict(event='ppo_disabled',worker=worker.name)),flush=True)
         return
     settings=configuration(args)
+    learner=json.loads((worker/'worker.json').read_text())
+    coefficient=learner.get('entropy_coefficient')
+    if coefficient is not None:
+        if isinstance(coefficient,bool) or not isinstance(coefficient,(int,float)) or not math.isfinite(coefficient) or coefficient<0:
+            raise ValueError('entropy_coefficient must be finite and nonnegative')
+        # Existing managers may still hold the older power-law launch options.
+        # Apply the saved per-learner setting at the final exec boundary too.
+        args+=['--train.entropy_schedule=constant','--train.ent_coef='+str(coefficient),
+               '--train.anneal_ent_coef=0']
     environment=dict(os.environ,DARKCHESS_ENGINE=settings['engine'],
         DARKCHESS_ENGINE_NODES=str(settings['nodes']),DARKCHESS_ENGINE_DEPTH=str(settings['depth']),
         DARKCHESS_ENGINE_SKILL=str(settings['skill']))
@@ -60,7 +70,8 @@ def main():
     runtime=Path(callback)/'engine-runtime.json'
     temporary=runtime.with_suffix('.tmp')
     temporary.write_text(json.dumps(dict(pid=os.getpid(),policies=10 if settings.get('foundation') else 9,
-        trainer_sha256=settings['trainer_sha256'],cycle=settings.get('cycle',0)))+'\n')
+        trainer_sha256=settings['trainer_sha256'],cycle=settings.get('cycle',0),
+        entropy_coefficient=coefficient))+'\n')
     temporary.replace(runtime)
     os.chdir(Path(__file__).resolve().parents[1])
     os.execve(settings['trainer'],[settings['trainer'],*args],environment)

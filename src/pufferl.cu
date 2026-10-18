@@ -1155,7 +1155,7 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
             int opening=(int)roundf(opening_share*env_count);
             int opening_moves=(int)dict_get(vk,"engine_opening_moves");
             assert(!opening||(opening_moves>0&&opening_moves<=DC_MAX_PLIES));
-            assert(frozen_start==0 && env_count>=16 && sparring_share>=0 && sparring_share<=.25f);
+            assert(frozen_start==0 && env_count>=16 && sparring_share>=0 && sparring_share<=.4f);
             assert(opening_share>=0 && opening_share<=sparring_share && opening<=sparring);
             assert(vec->num_policies==(sparring?10:9));
             int neural_count=env_count-sparring;
@@ -3785,6 +3785,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             dict_set(&new_log, "train/entropy_beta", puf_power_law_beta(
                 pufferl->hypers.beta0, pufferl->hypers.beta_alpha,
                 pufferl->epoch - 1 + pufferl->hypers.beta_epoch_offset));
+        } else if (!pufferl->hypers.anneal_ent_coef) {
+            dict_set(&new_log, "train/entropy_beta", pufferl->hypers.ent_coef);
         }
         if (pufferl->hypers.teacher_enabled) {
             dict_set(&new_log, "train/teacher_coef", puf_power_law_beta(
