@@ -29,12 +29,15 @@ def stopped(folder, method):
         and pause.read_text().strip()=='pretraining:'+plan['id'])
 
 
-def stalled(folder,method,started,limit):
+def stalled(folder,method,started,limit,startup_limit=None):
     worker=json.loads((folder/'workers'/method/'worker.json').read_text())
     plan=worker.get('pretraining',{})
     if worker.get('status')!='pretraining' or not plan.get('progress'):return False
     path=Path(plan['progress'])
-    heartbeat=max(started,path.stat().st_mtime if path.exists() else started)
+    modified=path.stat().st_mtime if path.exists() else 0
+    if modified<started and startup_limit is not None:
+        return time.time()-started>startup_limit
+    heartbeat=max(started,modified)
     return time.time()-heartbeat>limit
 
 
@@ -82,7 +85,7 @@ def supervise(args):
         try:
             while process.poll() is None:
                 if stopped(folder,args.worker):terminate(process);return 0
-                if stalled(folder,args.worker,started,args.stall_seconds):
+                if stalled(folder,args.worker,started,args.stall_seconds,args.startup_seconds):
                     print(json.dumps(dict(event='pretraining_stalled',worker=args.worker)),flush=True)
                     terminate(process);break
                 time.sleep(5)
@@ -104,10 +107,13 @@ def main():
     parser.add_argument('--worker',choices=('baseline','reconstruction','branching'),required=True)
     parser.add_argument('--steps',type=int,default=1000000000000)
     parser.add_argument('--stall-seconds',type=int,default=600)
+    parser.add_argument('--startup-seconds',type=int,default=600,
+                        help='Initial grace for restoring large pretraining novelty ledgers')
     parser.add_argument('--daemon',action='store_true')
     parser.add_argument('--watch-existing',action='store_true')
     args=parser.parse_args();directory=args.state.resolve()/'workers'/args.worker
     if args.stall_seconds<60:parser.error('Stall timeout must be at least 60 seconds')
+    if args.startup_seconds<60:parser.error('Startup timeout must be at least 60 seconds')
     with (directory/'supervisor.lock').open('a') as lock:
         if not acquire_supervisor(lock,args.state.resolve(),args.worker,args.watch_existing):
             print(json.dumps(dict(status='already_supervised',worker=args.worker)),flush=True);return 0

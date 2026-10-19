@@ -261,6 +261,15 @@ class SharedLeagueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'6 physical CPU cores'):
             shared.worker_cpu_affinities(available,2,topology)
 
+    def test_two_active_workers_fit_four_physical_cores(self):
+        available=set(range(8));topology={cpu:(0,cpu%4) for cpu in available}
+        plan=shared.worker_cpu_affinities(available,2,topology,
+                                        methods=('reconstruction','branching'))
+        self.assertEqual(plan,dict(reconstruction=[0,1,4,5],branching=[2,3,6,7]))
+        for methods in ((),('reconstruction','reconstruction'),('unknown',)):
+            with self.assertRaisesRegex(ValueError,'distinct known workers'):
+                shared.worker_cpu_affinities(available,2,topology,methods=methods)
+
     def test_worker_affinity_is_applied_and_recorded(self):
         plan=dict(baseline=[0,8],reconstruction=[1,9],branching=[2,10])
         with patch.object(shared,'worker_cpu_affinities',return_value=plan),\
@@ -280,7 +289,7 @@ class SharedLeagueTests(unittest.TestCase):
 
     def test_one_failed_learner_restarts_without_terminating_healthy_workers(self):
         with tempfile.TemporaryDirectory() as tmp:
-            folder=Path(tmp)
+            folder=Path(tmp);self.fixture(folder)
             for method in shared.METHODS:(folder/'workers'/method).mkdir(parents=True)
             tick=[0];launched=[]
             class Process:

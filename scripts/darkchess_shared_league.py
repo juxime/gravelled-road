@@ -22,10 +22,12 @@ PYTHON = ROOT.parents[1] / '.venv/bin/python'
 METHODS = ('baseline', 'reconstruction', 'branching')
 
 
-def worker_cpu_affinities(available, cores_per_worker, topology=None):
+def worker_cpu_affinities(available, cores_per_worker, topology=None, methods=METHODS):
     """Assign disjoint physical cores, retaining their allocated SMT siblings."""
     if isinstance(cores_per_worker,bool) or not isinstance(cores_per_worker,int) or cores_per_worker<1:
         raise ValueError('cpu_cores_per_worker must be a positive integer')
+    if not methods or len(set(methods))!=len(methods) or any(m not in METHODS for m in methods):
+        raise ValueError('cpu_worker_methods must contain distinct known workers')
     cores={}
     for cpu in sorted(available):
         if topology is None:
@@ -33,20 +35,22 @@ def worker_cpu_affinities(available, cores_per_worker, topology=None):
             key=tuple(int((folder/name).read_text()) for name in ('physical_package_id','core_id'))
         else:key=topology[cpu]
         cores.setdefault(key,[]).append(cpu)
-    required=len(METHODS)*cores_per_worker
+    required=len(methods)*cores_per_worker
     if len(cores)<required:
         raise ValueError(f'Need {required} physical CPU cores for the shared learners; '
                          f'only {len(cores)} available. Launch the shared group or worker '
-                         'inside a full 8-CPU step, not a narrow per-worker step.')
+                         'with enough CPUs for cpu_worker_methods.')
     groups=[cores[key] for key in sorted(cores)]
     return {method:sorted(cpu for group in groups[index*cores_per_worker:(index+1)*cores_per_worker]
-                          for cpu in group) for index,method in enumerate(METHODS)}
+                          for cpu in group) for index,method in enumerate(methods)}
 
 
 def bind_worker_cpu(state, method):
     count=state.get('cpu_cores_per_worker')
     if count is None:return None
-    plan=worker_cpu_affinities(os.sched_getaffinity(0),count)
+    plan=worker_cpu_affinities(os.sched_getaffinity(0),count,
+                               methods=state.get('cpu_worker_methods',METHODS))
+    if method not in plan:raise ValueError('Worker is excluded from cpu_worker_methods: '+method)
     os.sched_setaffinity(0,plan[method])
     actual=sorted(os.sched_getaffinity(0))
     if actual!=plan[method]:raise RuntimeError('Scheduler did not grant the assigned worker CPUs')
@@ -594,7 +598,8 @@ def run_group(args):
         def launch(method):
             output=(folder/'workers'/method/'manager.out').open('a')
             process=subprocess.Popen([str(PYTHON),str(ROOT/'scripts/darkchess_worker_supervisor.py'),
-                '--state',str(folder),'--worker',method,'--steps',str(args.steps),'--watch-existing'],
+                '--state',str(folder),'--worker',method,'--steps',str(args.steps),'--watch-existing',
+                '--startup-seconds',str(load(folder).get('pretraining_startup_seconds',600))],
                 cwd=ROOT,stdout=output,stderr=subprocess.STDOUT)
             output.close()
             return process

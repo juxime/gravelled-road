@@ -1,5 +1,6 @@
 import json
 import fcntl
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -61,6 +62,16 @@ class WorkerSupervisorTests(unittest.TestCase):
             for call in launch.call_args_list:
                 self.assertTrue(call.kwargs['start_new_session'])
                 self.assertEqual(call.args[0][-3:],['branching','--steps','1000'])
+
+    def test_large_ledger_grace_ends_after_first_new_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp);self.fixture(folder);progress=folder/'progress.json'
+            progress.write_text('{}');os.utime(progress,(100,100))
+            with patch.object(supervisor.time,'time',return_value=1000):
+                self.assertFalse(supervisor.stalled(folder,'branching',200,600,3600))
+                self.assertTrue(supervisor.stalled(folder,'branching',200,600,700))
+                os.utime(progress,(300,300))
+                self.assertTrue(supervisor.stalled(folder,'branching',200,600,3600))
 
 
 if __name__=='__main__':unittest.main()
