@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -36,6 +37,27 @@ def matchup(row):
             if key in row}
 
 
+def allocation_status(workers):
+    job=workers.get('reconstruction',{}).get('job')
+    if not job or not str(job).isdigit():return None
+    try:
+        result=subprocess.run(['squeue','-j',str(job),'-h','-o','%T|%R'],
+            capture_output=True,text=True,timeout=5)
+        if result.returncode or not result.stdout.strip():return None
+        state,_,reason=result.stdout.strip().splitlines()[0].partition('|')
+        return dict(state=state,reason=reason)
+    except (OSError,subprocess.TimeoutExpired):return None
+
+
+def apply_allocation(worker,allocation):
+    if (allocation and allocation['state']=='PENDING' and not worker.get('pausedByUser')
+            and worker['status'] in ('training','starting','evaluating','restarting',
+                                      'pretraining','preparing_pretraining_data')):
+        worker['lastReportedStatus']=worker['status']
+        worker.update(status='queued',queueReason=allocation['reason'])
+        worker['metrics']['SPS']=0
+
+
 class Collector:
     def __init__(self, folder):
         self.folder = Path(folder).resolve()
@@ -58,10 +80,13 @@ class Collector:
         data = snapshot(self.folder, include_gpu=False)
         state = json.loads((self.folder / "registry.json").read_text())
         now = data["at"]
+        allocation=allocation_status(data['workers'])
         for method in METHODS:
             directory = self.folder / "workers" / method
             worker = data["workers"][method]
             raw=json.loads((directory/'worker.json').read_text())
+            worker['learningRate']=raw.get('learning_rate',state.get('learning_rate'))
+            worker['entropyCoefficient']=worker.get('metrics',{}).get('train/entropy_beta',raw.get('entropy_coefficient'))
             pure=state.get('engine_opponent',{}).get('pure_evaluations',{}).get(method)
             if pure:
                 worker['pureStockfish']={k:pure[k] for k in ('wins','games','at','depth','nodes','skill')}
@@ -135,6 +160,7 @@ class Collector:
                 worker['metricsUpdatedAt']=timestamp(phase_modified) if phase_modified else None
                 worker['metricsAgeSeconds']=max(0,now-phase_modified) if phase_modified else None
                 worker['stale']=phase_modified is None or now-phase_modified>600
+            apply_allocation(worker,allocation)
             last = worker.get("last")
             report = self.report(last.get("probe")) if last else None
             if last:
@@ -160,7 +186,7 @@ class Collector:
                 "minimumWinRate": min((row["wins"] / games for row in rows), default=None) if games else None,
                 "matchups": [matchup(row) for row in rows],
             })
-        data.update(schema=2, updatedAt=timestamp(now), stateUpdatedAt=state.get("updated_at"),
+        data.update(schema=2, updatedAt=timestamp(now), stateUpdatedAt=state.get("updated_at"),allocation=allocation,
                     threshold=state["threshold"], randomShare=0, currentPool=data["pool"], archive=archive,
                     configuration={"recent": 4, "older": 4, "probeGames": state["probe_games"],
                                    "confirmationGames": state["confirmation_games"],
