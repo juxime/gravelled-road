@@ -1,0 +1,50 @@
+--- a/src/board.js
++++ b/src/board.js
+@@ -141 +141 @@
+-export function getVisibleSquares(board, color) {
++export function getVisibleSquares(board, color, gs = {}) {
+@@ -165 +165 @@
+-      // Diagonal attack squares: always visible (pawn always watches these)
++      // Native Dark Chess reveals pawn diagonals only for actual captures.
+@@ -168 +168,7 @@
+-        if (capSq) visible.add(capSq);
++        if (capSq && board[capSq] && board[capSq].ownerId !== color) visible.add(capSq);
++        if (capSq && !board[capSq] && gs.turnColor === color && gs.enPassantTarget === capSq) {
++          const victim = squareAt(fi + dfi, r);
++          if (board[victim]?.type === 'pawn' && board[victim].ownerId !== color) {
++            visible.add(capSq); visible.add(victim);
++          }
++        }
+--- a/src/FogChess.js
++++ b/src/FogChess.js
+@@ -179 +179,3 @@
+-    return actions.filter(a => !isPawnPush(state.board, a) || visible.has(a.to));
++    return actions.filter(a => !isPawnPush(state.board, a) || (visible.has(a.to)
++      && (Math.abs(Number(a.to[1]) - Number(a.from[1])) !== 2
++        || visible.has(a.from[0] + (Number(a.from[1]) + Number(a.to[1])) / 2))));
+@@ -310 +312,2 @@
+-    const visible = getVisibleSquares(state.board, playerId);
++    const visible = getVisibleSquares(state.board, playerId,
++      { ...state.gameSpecific, turnColor: state.activePlayers[0] });
+--- a/src/exactBelief.js
++++ b/src/exactBelief.js
+@@ -691,0 +692 @@
++  const pawnCapture = []; // pairs: diagonal destination and adjacent EP victim
+@@ -704,2 +705,2 @@
+-      if (f > 0) add(r1 * 8 + f - 1);
+-      if (f < 7) add(r1 * 8 + f + 1);
++      if (f > 0) pawnCapture.push(r1 * 8 + f - 1, r * 8 + f - 1);
++      if (f < 7) pawnCapture.push(r1 * 8 + f + 1, r * 8 + f + 1);
+@@ -721,0 +723,2 @@
++    pawnCapture: Int8Array.from(pawnCapture),
++    epActive: observation.activePlayers?.[0] === (mySign > 0 ? 'white' : 'black'),
+@@ -739,0 +743,9 @@
++  const add = i => { if (i < 32) lo |= (1 << i); else hi |= (1 << (i - 32)); };
++  const captures = ctx.pawnCapture;
++  for (let k = 0; k < captures.length; k += 2) {
++    const to = captures[k], victim = captures[k + 1];
++    if (cand[to] * ctx.mySign < 0) add(to);
++    else if (ctx.epActive && !cand[to] && cand[65] === to + 1 && cand[victim] === -ctx.mySign) {
++      add(to); add(victim);
++    }
++  }

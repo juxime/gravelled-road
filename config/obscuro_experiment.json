@@ -1,0 +1,17 @@
+{
+  "upstream": "https://github.com/opowell/obscuro-chess",
+  "upstream_commit": "3d41b35eb8100aa06acd993fe5bbbf9357cd538d",
+  "search_commit": "fd91cdab8dddd8e7ed591c4d060665267f281f5b",
+  "implementation": "independent open-source implementation, not the original authors' executable",
+  "difficulty": 100,
+  "worlds": 48,
+  "search_ms": 2000,
+  "stockfish_depth": 7,
+  "belief_cap": 1000000,
+  "production_pool_mutation": false,
+  "runtime_sha256": {
+    "src/board.js": "5721ec5d5ec235e874aa50b9cbd465c03c18d866b5f471373a777c32510eca35",
+    "src/FogChess.js": "803783d59fb0bf84a3b2d8bf7b0b0cccdc1513f0fa8fc2bc1b3890c8e1e76c5b",
+    "src/exactBelief.js": "99d26d91a5b80fd7bbd891846ac350cbef17388393bd33717c6c616922890d9e"
+  }
+}
