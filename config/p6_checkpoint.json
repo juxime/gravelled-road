@@ -1,0 +1,95 @@
+{
+  "id": "Gravel Road P6",
+  "paragon_id": "p0006",
+  "hidden": 2048,
+  "layers": 4,
+  "observations": 996,
+  "actions": 97,
+  "arch_variant": 1,
+  "policy_format": 3,
+  "parameters": 52580352,
+  "bytes": 210321408,
+  "sha256": "921a5fdd9c172bcc6aabb686fc72e0f60048351c08a9e7142302d9d87a592033",
+  "frozen_at": "2026-10-19T04:01:10.194291+00:00",
+  "steps": 779091968,
+  "chunks": [
+    {
+      "file": "p6-00.bin",
+      "bytes": 14680064,
+      "sha256": "716965a65c2d8b6d2bd3a9f3ada8f55410ff630a4bd212b501d2d576cd89d393"
+    },
+    {
+      "file": "p6-01.bin",
+      "bytes": 14680064,
+      "sha256": "8255631fbb8598cae8fd621f19173ce65d2419bf295e0334afbc3ceb768da063"
+    },
+    {
+      "file": "p6-02.bin",
+      "bytes": 14680064,
+      "sha256": "a3495f07460ec968c7160d80f3cae52079a272d4fa46b0cf1aaa7491c0f0053e"
+    },
+    {
+      "file": "p6-03.bin",
+      "bytes": 14680064,
+      "sha256": "0f26fc462d8499049da95af80576e546c2dda0f09ae062fc734258475ac4b68f"
+    },
+    {
+      "file": "p6-04.bin",
+      "bytes": 14680064,
+      "sha256": "d0f42f70ae54f975d70581e314aeddbf13b55dad4f52c85dbbc88fa6b0857e5b"
+    },
+    {
+      "file": "p6-05.bin",
+      "bytes": 14680064,
+      "sha256": "10942acae8f55509e24075245b191cafd3a1cb8584241912a404765b947f8f80"
+    },
+    {
+      "file": "p6-06.bin",
+      "bytes": 14680064,
+      "sha256": "33fa22dcf076750622ff044d6befffc791b0e08b14964bc2215cf1761ed67f8c"
+    },
+    {
+      "file": "p6-07.bin",
+      "bytes": 14680064,
+      "sha256": "ad0c9c667d928f1e77d0042c9732bd0f1c1c4483dcc4fceb95854617be9a86c7"
+    },
+    {
+      "file": "p6-08.bin",
+      "bytes": 14680064,
+      "sha256": "4f369ffa2472399b47029864ee3d75dacaf003c40402046ecc450caec8cc4041"
+    },
+    {
+      "file": "p6-09.bin",
+      "bytes": 14680064,
+      "sha256": "f1f3c6b5e8adda9bdb647c2ba577d535a12f441c612ac86912016e910b1f28ff"
+    },
+    {
+      "file": "p6-10.bin",
+      "bytes": 14680064,
+      "sha256": "83d0c1fd3e0e57894f50084c5cd93e28b8cb897fadc4a568cb9772f7c1b6c060"
+    },
+    {
+      "file": "p6-11.bin",
+      "bytes": 14680064,
+      "sha256": "d439a90de8e75d27f34efc0879cf66de98d81c9bb1f5b0a815e576b218f44d5d"
+    },
+    {
+      "file": "p6-12.bin",
+      "bytes": 14680064,
+      "sha256": "08008ef37fac034a34da9e59e9f7c97b6aebd8ba0e6c93326ac10a28ca0aa19d"
+    },
+    {
+      "file": "p6-13.bin",
+      "bytes": 14680064,
+      "sha256": "490a935e7c8a7d19ebab8174616d861faab8191032ddbeddf32997d3e66202fd"
+    },
+    {
+      "file": "p6-14.bin",
+      "bytes": 4800512,
+      "sha256": "74168c5e6ec4012485b11b75b2a8848d2133c4be54210292f225624ec1f56368"
+    }
+  ],
+  "source": "https://github.com/SobhanMP/gravel-road/tree/darkchess/p6-checkpoint/paragons/darkchess_pickplace97/p0006-921a5fdd9c17",
+  "runtime_commit": "e75b190294840a4bc20beff80158d6e5f5d89929",
+  "checkpoint_commit": "86c469078e6bcb45889c06d66e9a65e4e31de97b"
+}
