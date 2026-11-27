@@ -1,0 +1,32 @@
+{
+  "checkpoint": {
+    "path": "checkpoints/pre-feedback-2585986.pt",
+    "sha256": "592fc80f3455c80ed272afe26cce2a9191f40f4f00c3f075a3a209a1d0f08520",
+    "bytes": 12390311,
+    "completed_training_games": 2585986,
+    "iteration": 70884,
+    "checkpoint_utc": "2026-11-24T02:20:15.682229+00:00",
+    "optimizer_phase": "selfplay"
+  },
+  "training_source_manifest_sha256": "fc5cb04e94d1286d920cc8ed9b911f36c8de60200f68a537a9039aeca4ec044d",
+  "training_configuration_sha256": "f713ef3d9f35f061d560bfb736d7e4117d93264fc01c7df436e2071741902dbc",
+  "source_files_sha256": {
+    "darkchess_v2/__init__.py": "5372d45b17d22c6588a272fc3dac4270cf419c95b4983ab47c40d7ddf5ed4571",
+    "darkchess_v2/encoding.py": "2f6352abe291765331e87be7785df11c919030b6ce360fc4872a69649e700e04",
+    "darkchess_v2/model.py": "b459c8a83157477a0d67152579c827b3cc7315c83c2f7cd4a953713af8f26c5f"
+  },
+  "checkpoint_kind": "Original learner checkpoint saved before Stockfish feedback updates",
+  "example": {
+    "color": "white",
+    "referee": "Pinned original dark-chess native rules",
+    "frame_count": 3,
+    "native_rules_sha256": "6ced8c144f31059534d480c8f69ae27784cec681492944e53612ac471a22d014"
+  },
+  "verification_runtime": {
+    "python": "3.9.6",
+    "system": "Darwin",
+    "machine": "arm64",
+    "torch": "2.8.0",
+    "numpy": "2.0.2"
+  }
+}

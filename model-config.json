@@ -1,0 +1,7 @@
+{
+  "hidden_dim": 128,
+  "heads": 8,
+  "layers": 4,
+  "query_chunk_size": 64,
+  "checkpoint_gnn": false
+}
