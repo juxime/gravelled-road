@@ -1,0 +1,122 @@
+{
+  "repository": "https://github.com/PufferAI/PufferLib",
+  "retrieved": "2026-10-12",
+  "kind": "Git fork with native Darkchess extensions",
+  "files": [
+    {
+      "path": "src/algo.cu",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/algo.cu",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "beb55f848076b6e089b015cf90970bb0d7a38290aa6e1ff74c961d9d4e1471f1",
+      "local_sha256": "a25b4d72842ae9373e6fe088ab9ff5bb57226ab4fc271edfbf1f722ba7257b88",
+      "initial_source_snapshot_sha256": "beb55f848076b6e089b015cf90970bb0d7a38290aa6e1ff74c961d9d4e1471f1"
+    },
+    {
+      "path": "src/pufferl.cu",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/pufferl.cu",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "046688e753bf5b3c5485c0e061abeb8a19606db4556b83e243466fc3274d058f",
+      "local_sha256": "5e7670c71e5510e6f30004e0b9841c722a829aae1e1fa283ddf1ba281e1e8ee2",
+      "initial_source_snapshot_sha256": "3901ddcb49e29509c88f6963a0c1518695dff18cff5c49563f68cf3fe988f6ab"
+    },
+    {
+      "path": "src/protein.cu",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/protein.cu",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "7127fe4fa3e9b0ab76ae0b8a4703357318366b1292f835f02b23bd98a6c90538",
+      "local_sha256": "f5cedb2618303774a1e067bb74240e7a9abab67880a18da9e025808600733017",
+      "initial_source_snapshot_sha256": "7e43ffe907b74d08d4bcc73cc9e441f15cdf3c29bd403e42f08811b7eced8e2e"
+    },
+    {
+      "path": "src/ini.h",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/ini.h",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "cd4c83ba12ba40a7bef03ad810246cc0a5880f81e8566f6ac5a089b5c598859f",
+      "local_sha256": "cd4c83ba12ba40a7bef03ad810246cc0a5880f81e8566f6ac5a089b5c598859f",
+      "initial_source_snapshot_sha256": "5e4064004ade9af782efa7548ea56c13e7e6bed564308c3005f8bee237b32734"
+    },
+    {
+      "path": "src/pufferenv.h",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/pufferenv.h",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "3324a670791e2b3e46cbe7d10d9233d52fbc258e0d7e37d5b0c470e580de880c",
+      "local_sha256": "57cc12caf83e27a26a3c5f27562a9b5d43956da741c8aa42526a8b1c05101d53",
+      "initial_source_snapshot_sha256": "c523b9dfa7717a839d3f6c244015c9dc2ed8818e100a1c465ca3cf11bf5ce0c4"
+    },
+    {
+      "path": "config/default.ini",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/config/default.ini",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "7f493977f49f2537a59c18c2a283f062e5d6063d9e130c2d15f6be075cda1084",
+      "local_sha256": "fb91e25e2911817f7b16734941a19752f3db34233e2ddc13d639a62bab3083ca",
+      "initial_source_snapshot_sha256": "cfcff628c951a905f2f413774ffa9135df516df4f3f85210535a76becd683c41"
+    },
+    {
+      "path": "build.sh",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/build.sh",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "3682a835ef989391b11ab53cc02bede0551b46d9302e32e2f98758d598cb879a",
+      "local_sha256": "3682a835ef989391b11ab53cc02bede0551b46d9302e32e2f98758d598cb879a",
+      "initial_source_snapshot_sha256": "24c65d2f74effff8f852830687669096f0e2d9659e335ea5503c165d5c6980b6"
+    },
+    {
+      "path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/LICENSE",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "24dae53fbe9da4b15693499b043783c7572b894ac9a5dbc6889856a409c24dee",
+      "local_sha256": "24dae53fbe9da4b15693499b043783c7572b894ac9a5dbc6889856a409c24dee",
+      "initial_source_snapshot_sha256": "3b095f95738558bda7252060b755313606e162da6e89b138518d572a1f9e0161"
+    },
+    {
+      "path": "src/ocean.cu",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/ocean.cu",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "511ea7c7c516f3fa658eb6e55f3b4b7204b467d0ce1c816b152ed90f10c5f7ff",
+      "local_sha256": "511ea7c7c516f3fa658eb6e55f3b4b7204b467d0ce1c816b152ed90f10c5f7ff",
+      "initial_source_snapshot_sha256": "6c8798c39403b6f446827475329c9a36dea28df6a04801e24a7c8429632faaf5"
+    },
+    {
+      "path": "src/puffercpu.c",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/puffercpu.c",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "6bbcd2d5f37e133972f9bb6df45e3412b8b856893c23764e1ce77582550a7adf",
+      "local_sha256": "6bbcd2d5f37e133972f9bb6df45e3412b8b856893c23764e1ce77582550a7adf",
+      "initial_source_snapshot_sha256": "a9478322caa7179b9322420ee79f77857b0b250034227fcfb4e45d9959185281"
+    },
+    {
+      "path": "src/constellation.c",
+      "url": "https://raw.githubusercontent.com/PufferAI/PufferLib/6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2/src/constellation.c",
+      "revision": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+      "upstream_sha256": "deda12600fb99755994dcb0a9b84c442dac76259b15910eea83e398150c1f6c4",
+      "local_sha256": "9c85391834c97e20b6b4532458032fe483c4cd9603b16c47dcb0fd212d14913d",
+      "initial_source_snapshot_sha256": "deda12600fb99755994dcb0a9b84c442dac76259b15910eea83e398150c1f6c4"
+    }
+  ],
+  "local_extensions": [
+    "src/train_layout.h",
+    "ocean/darkchess/",
+    "config/darkchess.ini",
+    "scripts/",
+    "tests/",
+    "src/sweep_resume.h",
+    "src/sweep_retention.h",
+    "resources/constellation/",
+    "resources/shared/",
+    "vendor/",
+    "src/entropy_schedule.h"
+  ],
+  "reference": {
+    "nanogamekits_revision": "5fc335a0ab77a7e3ef5ab49a52d74f94399192c3",
+    "kansoku_files": {
+      "kansoku/runtime/collector.py": "ddaa5aa0ef38759eaa1d11d85ec60820430df3ca1345c9ab74550c92471e6294",
+      "kansoku/config.py": "b72240787fdefc7f80f02d9bc747ce0efb42320f7f6ebd0e63a065df3957dc76",
+      "kansoku/training/losses.py": "434990bc9d80be7856195dd6891bc4dbcd527e92cc0f5a1915dacebcfa761514"
+    }
+  },
+  "constellation_assets_manifest": "resources/constellation/upstream-assets.json",
+  "constellation_browser_assets_manifest": "reports/darkchess_constellation.json",
+  "git_base_commit": "6ffa5b10dbbbe4d1e8288367c7d9d3acd3bad4a2",
+  "git_branch": "darkchess/paragon-cycles",
+  "git_remote": "upstream",
+  "git_history_fetched": "2026-10-13"
+}

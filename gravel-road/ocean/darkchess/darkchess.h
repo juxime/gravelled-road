@@ -1,0 +1,186 @@
+#pragma once
+#include "rules.h"
+
+typedef float obs_t;
+#define PUF_HAS_BOT_POLICY
+#include "pufferenv.h"
+
+#define OBS_SIZE DC_OBS_SIZE
+#define ACT_SIZES {DC_ACTIONS}
+#define NUM_ATNS 1
+// Use beta * KL(policy || uniform_legal); beta is a scheduled trainer scalar.
+#define PUF_ENTROPY_UNIFORM_KL
+
+struct Log {
+    float perf, score, episode_return, episode_length, n;
+    float wins, draws, losses, invalids;
+};
+
+struct Env {
+    int num_agents;
+    Log log;
+    Agent agents[2];
+    int tag, boundary_reached;
+    unsigned int rng;
+    DCGame game;
+    uint64_t random_state;
+    int agent_color[2], num_bots, bot_policy, max_plies;
+    float random_opponent_percent;
+};
+
+static void dc_write_observations(Env* env) {
+    const DCBoard* board = &env->game.board;
+    DCMove moves[DC_MAX_MOVES];
+    int count = dc_moves(board, board->turn, moves);
+    for (int i = 0; i < env->num_agents; i++) {
+        Agent* agent = &env->agents[i];
+        int color = env->agent_color[i];
+        char view[65];
+        dc_view(board, color, view);
+        dc_encode_view(view, color, board->ply, 0, agent->observations);
+        memset(agent->action_mask, 0, DC_ACTIONS);
+        if (board->turn != color || board->done) {
+            agent->action_mask[DC_NOOP] = 1;
+        } else {
+            for (int m = 0; m < count; m++) agent->action_mask[dc_action(moves[m], color)] = 1;
+        }
+    }
+}
+
+static void dc_new_episode(Env* env) {
+    dc_reset(&env->game);
+    // Alternate randomly by episode, including historical-opponent games.
+    env->agent_color[0] = dc_random(&env->random_state) & 1 ? 1 : -1;
+    env->agent_color[1] = -env->agent_color[0];
+    if (env->num_agents == 2 && env->random_opponent_percent > 0)
+        env->num_bots = (double)(dc_random(&env->random_state) >> 11) * 0x1.0p-53
+            < env->random_opponent_percent;
+    dc_write_observations(env);
+}
+
+void puf_reset(Env* env) {
+    env->boundary_reached = 0;
+    for (int i = 0; i < env->num_agents; i++) {
+        env->agents[i].rewards[0] = 0;
+        env->agents[i].terminals[0] = 0;
+    }
+    dc_new_episode(env);
+}
+
+void puf_init(Env* env, Dict* kwargs) {
+    env->num_agents = (int)dict_get(kwargs, "num_agents");
+    env->num_bots = (int)dict_get(kwargs, "num_bots");
+    env->bot_policy = (int)dict_get(kwargs, "bot_policy");
+    env->max_plies = (int)dict_get(kwargs, "max_plies");
+    env->random_opponent_percent = dict_find(kwargs, "random_opponent_percent")
+        ? dict_get(kwargs, "random_opponent_percent") : 0;
+    assert(isfinite(env->random_opponent_percent) && env->random_opponent_percent >= 0
+        && env->random_opponent_percent <= 1);
+    assert((env->num_agents == 2 && env->num_bots == 0)
+        || (env->num_agents == 1 && env->num_bots == 1));
+    assert(env->max_plies > 0 && env->max_plies <= DC_MAX_PLIES);
+    assert(env->bot_policy >= 1 && env->bot_policy <= 2);
+    env->random_state = ((uint64_t)(unsigned int)dict_get(kwargs, "seed") << 32) | env->rng;
+    env->agents[0].policy = 0;
+    env->agents[1].policy = 1;
+}
+
+void puf_set_bot_policy(Env* env, int bot_policy) {
+    assert(bot_policy >= 1 && bot_policy <= 2);
+    env->bot_policy = bot_policy;
+}
+
+static int dc_bot_action(Env* env) {
+    // Bots have exactly the same fogged board as the policy. They do not search
+    // the full training state to detect hidden threats.
+    DCBoard view_board = env->game.board;
+    int color = view_board.turn;
+    char view[65];
+    dc_view(&view_board, color, view);
+    for (int i = 0; i < 64; i++) view_board.cells[i] = (int8_t)dc_symbol(view[i]);
+    view_board.castling &= color == 1 ? 3 : 12;
+    DCMove moves[DC_MAX_MOVES];
+    int count = dc_moves(&view_board, color, moves);
+    assert(count > 0);
+    if (env->bot_policy == 1) return dc_action(moves[dc_random(&env->random_state) % count], color);
+    static const float values[8] = {0, 1, 3, 3, 5, 9, 1000, 0};
+    float best = -1e30f;
+    int chosen = 0;
+    for (int i = 0; i < count; i++) {
+        DCMove move = moves[i];
+        DCBoard after = view_board;
+        int captured = dc_apply(&after, move);
+        float score = values[abs(captured)] + (move.promotion ? values[move.promotion] - 1 : 0);
+        DCMove replies[DC_MAX_MOVES];
+        int replies_count = dc_moves(&after, -color, replies), unsafe = 0;
+        for (int j = 0; j < replies_count; j++)
+            unsafe |= after.cells[replies[j].to] == color * DC_KING;
+        score -= unsafe ? 2000.0f : 0.0f;
+        score += (float)(dc_random(&env->random_state) >> 40) * 0x1.0p-24f * 0.1f;
+        if (score > best) { best = score; chosen = i; }
+    }
+    return dc_action(moves[chosen], color);
+}
+
+void puf_step(Env* env) {
+    DCBoard* board = &env->game.board;
+    for (int i = 0; i < env->num_agents; i++) {
+        env->agents[i].rewards[0] = 0;
+        env->agents[i].terminals[0] = 0;
+    }
+    env->boundary_reached = 0;
+    int mover = env->agent_color[0] == board->turn ? 0 : 1;
+    int action;
+    if (mover == 1 && env->num_bots) {
+        action = dc_bot_action(env);
+    } else {
+        float raw = env->agents[mover].actions[0];
+        action = isfinite(raw) && raw >= 0 && raw < DC_ACTIONS && raw == floorf(raw) ? (int)raw : -1;
+    }
+    int invalid = dc_step(&env->game, action, env->max_plies) < 0;
+    if (invalid) {
+        board->done = 1;
+        board->winner = -board->turn;
+        env->log.invalids += 1;
+    }
+    if (board->done) {
+        int result = board->winner * env->agent_color[0];
+        env->log.perf += (result + 1) * 0.5f;
+        env->log.score += result;
+        env->log.episode_return += result;
+        env->log.episode_length += board->ply;
+        env->log.wins += result > 0;
+        env->log.draws += result == 0;
+        env->log.losses += result < 0;
+        env->log.n += 1;
+        for (int i = 0; i < env->num_agents; i++) {
+            env->agents[i].rewards[0] = (float)(board->winner * env->agent_color[i]);
+            env->agents[i].terminals[0] = 1;
+        }
+        env->boundary_reached = 1;
+        // Same-step reset preserves the terminal rewards/flags for the learner.
+        dc_new_episode(env);
+    } else {
+        dc_write_observations(env);
+    }
+}
+
+void puf_log(Log* log, Dict* out) {
+    dict_set(out, "perf", log->perf);
+    dict_set(out, "score", log->score);
+    dict_set(out, "episode_return", log->episode_return);
+    dict_set(out, "episode_length", log->episode_length);
+    dict_set(out, "n", log->n);
+    dict_set(out, "wins", log->wins);
+    dict_set(out, "draws", log->draws);
+    dict_set(out, "losses", log->losses);
+    dict_set(out, "invalids", log->invalids);
+}
+
+void puf_render(Env* env) {
+    char view[65];
+    dc_view(&env->game.board, env->agent_color[0], view);
+    for (int rank = 7; rank >= 0; rank--) printf("%.8s\n", view + rank * 8);
+}
+
+void puf_close(Env* env) { (void)env; }
